@@ -48,7 +48,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private val audio = StartupAudio()
     private val sandbox = PhysicsSandboxEngine(audio)
-    private val renderer = VRRenderer(sandbox)
+    private val renderer = VRRenderer(sandbox, this)
 
     private lateinit var startupOverlay: FrameLayout
     private lateinit var hudStatusText: TextView
@@ -99,22 +99,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     @Volatile
     var currentNpcMeshBuffers: PolygonAnatomyMesh.MeshBuffers =
         PolygonAnatomyMesh.buildBuffers(PolygonAnatomyMesh.humanoidParts())
-        private set
+        internal set
 
     @Volatile
     var currentHandMeshBuffers: PolygonAnatomyMesh.MeshBuffers =
         PolygonAnatomyMesh.buildBuffers(PolygonAnatomyMesh.handParts())
-        private set
+        internal set
 
     @Volatile
-    var currentWeaponMeshBuffers: PolygonAnatomyMesh.MeshBuffers =
+    var currentWeaponMeshBuffers: WeaponPolygonMesh.MeshBuffers =
         WeaponPolygonMesh.buildBuffers(WeaponPolygonMesh.weaponParts(selectedWeapon.name))
-        private set
+        internal set
 
     @Volatile
-    var currentWeaponTableMeshBuffers: PolygonAnatomyMesh.MeshBuffers =
+    var currentWeaponTableMeshBuffers: WeaponTableMesh.MeshBuffers =
         WeaponTableMesh.buildBuffers(WeaponTableMesh.tableParts(spawnTableX, 0f, spawnTableZ))
-        private set
+        internal set
 
     private val requestCameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
