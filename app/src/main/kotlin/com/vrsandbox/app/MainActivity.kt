@@ -51,8 +51,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var sensorManager: SensorManager
     private var gyroSensor: Sensor? = null
 
-    private val audio = StartupAudio()
-    private val sandbox = PhysicsSandboxEngine(audio)
+    private val sandbox = PhysicsSandboxEngine()
     private val renderer = VRRenderer(sandbox)
 
     private lateinit var startupOverlay: FrameLayout
@@ -321,7 +320,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         lastNpcTickMs = SystemClock.uptimeMillis()
         rebuildMeshes()
         renderer.isStartupActive = true
-        audio.playStartupChime()
         uiHandler.postDelayed({ showStartupMenuPhase() }, 2200L)
         uiHandler.post(hudUpdater)
         uiHandler.post(handFrameAnalyzer)
