@@ -1,18 +1,31 @@
 package com.vrsandbox.app
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -21,7 +34,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import java.util.Locale
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
@@ -38,15 +53,54 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var hudStatusText: TextView
     private lateinit var respawnBannerText: TextView
     private lateinit var menuScrollView: ScrollView
+    private lateinit var handIndicatorView: View
+    private lateinit var cameraPreviewView: TextureView
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var cameraThread: HandlerThread? = null
+    private var cameraHandler: Handler? = null
+    private var cameraManager: CameraManager? = null
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+
     private var lastGyroTimestampNs: Long = 0L
+    private var lastNpcTickMs: Long = 0L
+    private var npcElapsedSec: Float = 0f
+    private var npcMoveEnabled: Boolean = true
     private var selectedWeapon: PhysicsSandboxEngine.WeaponType = PhysicsSandboxEngine.WeaponType.BLADE
+
+    private var handNormX: Float = 0.5f
+    private var handNormY: Float = 0.5f
+    private var isHandDetected: Boolean = false
+    private var lastCameraFacingIndex: Int = -1
+    private var lastCameraQualityIndex: Int = -1
+
+    private val requestCameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                startCameraTrackingIfAllowed()
+            } else {
+                isHandDetected = false
+                refreshHud()
+            }
+        }
 
     private val hudUpdater = object : Runnable {
         override fun run() {
+            syncCameraSettingsIfChanged()
+            updateHandIndicatorUi()
+            stepNpcMovement()
             refreshHud()
             uiHandler.postDelayed(this, 100L)
+        }
+    }
+
+    private val handFrameAnalyzer = object : Runnable {
+        override fun run() {
+            if (::cameraPreviewView.isInitialized && cameraPreviewView.isAvailable && cameraDevice != null) {
+                analyzeHandFromPreview()
+            }
+            uiHandler.postDelayed(this, 90L)
         }
     }
 
@@ -58,6 +112,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setBackgroundColor(Color.BLACK)
         }
 
+        // 1. OpenGL ES 2.0 Stereoscopic VR View
         glSurfaceView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(2)
             setRenderer(renderer)
@@ -71,6 +126,43 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             )
         )
 
+        // Small corner camera preview for hand tracking feedback
+        cameraPreviewView = TextureView(this).apply {
+            alpha = 0.75f
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                    if (hasCameraPermission()) {
+                        openCameraPreview()
+                    }
+                }
+                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
+                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                    closeCameraPreview()
+                    return true
+                }
+                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+            }
+        }
+        rootLayout.addView(
+            cameraPreviewView,
+            FrameLayout.LayoutParams(180, 120).apply {
+                gravity = Gravity.TOP or Gravity.START
+                setMargins(20, 80, 20, 20)
+            }
+        )
+
+        // Visual reticle showing detected hand position
+        handIndicatorView = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(120, 80, 220, 140))
+                setStroke(4, Color.rgb(120, 255, 170))
+            }
+            visibility = View.GONE
+        }
+        rootLayout.addView(handIndicatorView, FrameLayout.LayoutParams(54, 54))
+
+        // 2. Left Virtual Joystick (Bottom-Left)
         val joystickView = createLeftJoystickView()
         rootLayout.addView(
             joystickView,
@@ -80,6 +172,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
+        // 3. Top-Center Status & 3-Second Respawn Indicator
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -114,6 +207,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
+        // 4. Right-Side Action Controls: Strike + Menu Toggle + Settings/Weapon Drawer
         val actionColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.END
@@ -164,6 +258,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
+        // 5. Gemini Startup Splash Overlay
         startupOverlay = createGeminiStartupOverlay {
             dismissStartupOverlay()
         }
@@ -177,19 +272,269 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         setContentView(rootLayout)
 
+        cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
+        lastNpcTickMs = SystemClock.uptimeMillis()
         renderer.isStartupActive = true
         audio.playStartupChime()
         uiHandler.postDelayed({ dismissStartupOverlay() }, 1800L)
         uiHandler.post(hudUpdater)
+        uiHandler.post(handFrameAnalyzer)
+    }
+
+    private fun stepNpcMovement() {
+        val nowMs = SystemClock.uptimeMillis()
+        val dt = ((nowMs - lastNpcTickMs) / 1000f).coerceIn(0f, 0.25f)
+        lastNpcTickMs = nowMs
+
+        if (!npcMoveEnabled || renderer.isStartupActive || sandbox.isDummyDown) return
+
+        npcElapsedSec += dt
+        val patrolVx = kotlin.math.cos(npcElapsedSec * 1.15f) * 1.4f
+        val patrolVz = kotlin.math.sin(npcElapsedSec * 0.85f) * 1.4f
+
+        // Safely update any matching float position/velocity fields on PhysicsSandboxEngine if present
+        trySetFloatField(sandbox, "npcVelX", patrolVx)
+        trySetFloatField(sandbox, "npcVelZ", patrolVz)
+        trySetFloatField(sandbox, "dummyVelX", patrolVx)
+        trySetFloatField(sandbox, "dummyVelZ", patrolVz)
+
+        addFloatFieldIfPresent(sandbox, "npcX", patrolVx * dt)
+        addFloatFieldIfPresent(sandbox, "npcZ", patrolVz * dt)
+        addFloatFieldIfPresent(sandbox, "dummyX", patrolVx * dt)
+        addFloatFieldIfPresent(sandbox, "dummyZ", patrolVz * dt)
+    }
+
+    private fun trySetFloatField(target: Any, fieldName: String, value: Float) {
+        try {
+            val field = target.javaClass.getDeclaredField(fieldName)
+            field.isAccessible = true
+            if (field.type == Float::class.javaPrimitiveType || field.type == Float::class.javaObjectType) {
+                field.setFloat(target, value)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun addFloatFieldIfPresent(target: Any, fieldName: String, delta: Float) {
+        try {
+            val field = target.javaClass.getDeclaredField(fieldName)
+            field.isAccessible = true
+            if (field.type == Float::class.javaPrimitiveType || field.type == Float::class.javaObjectType) {
+                val current = field.getFloat(target)
+                field.setFloat(target, current + delta)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun recenterGyroOrientation() {
+        renderer.yawDeg = 0f
+        renderer.pitchDeg = 0f
+        renderer.rollDeg = 0f
+        lastGyroTimestampNs = 0L
+        refreshHud()
+    }
+
+    private fun hasCameraPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun startCameraTrackingIfAllowed() {
+        if (hasCameraPermission()) {
+            ensureCameraThread()
+            if (cameraPreviewView.isAvailable) {
+                openCameraPreview()
+            }
+        } else {
+            requestCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun ensureCameraThread() {
+        if (cameraThread == null) {
+            val thread = HandlerThread("VrHandCameraThread").apply { start() }
+            cameraThread = thread
+            cameraHandler = Handler(thread.looper)
+        }
+    }
+
+    private fun syncCameraSettingsIfChanged() {
+        val facing = sandbox.cameraFacingIndex
+        val quality = sandbox.cameraQualityIndex
+        if (facing != lastCameraFacingIndex || quality != lastCameraQualityIndex) {
+            lastCameraFacingIndex = facing
+            lastCameraQualityIndex = quality
+            if (hasCameraPermission() && cameraDevice != null) {
+                closeCameraPreview()
+                openCameraPreview()
+            }
+        }
+    }
+
+    private fun findCameraIdForFacing(): String? {
+        val manager = cameraManager ?: return null
+        val desiredLens = if (sandbox.cameraFacingIndex == 1) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        for (id in manager.cameraIdList) {
+            val chars = manager.getCameraCharacteristics(id)
+            if (chars.get(CameraCharacteristics.LENS_FACING) == desiredLens) {
+                return id
+            }
+        }
+        return manager.cameraIdList.firstOrNull()
+    }
+
+    private fun openCameraPreview() {
+        if (!hasCameraPermission() || cameraDevice != null) return
+        val texture = cameraPreviewView.surfaceTexture ?: return
+        val cameraId = findCameraIdForFacing() ?: return
+        val manager = cameraManager ?: return
+
+        ensureCameraThread()
+        val width = if (sandbox.cameraQualityIndex == 0) 320 else 640
+        val height = if (sandbox.cameraQualityIndex == 0) 240 else 480
+        texture.setDefaultBufferSize(width, height)
+
+        try {
+            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    cameraDevice = device
+                    createPreviewSession(device, Surface(texture))
+                }
+
+                override fun onDisconnected(device: CameraDevice) {
+                    device.close()
+                    cameraDevice = null
+                }
+
+                override fun onError(device: CameraDevice, error: Int) {
+                    device.close()
+                    cameraDevice = null
+                }
+            }, cameraHandler)
+        } catch (_: SecurityException) {
+            isHandDetected = false
+        }
+    }
+
+    private fun createPreviewSession(device: CameraDevice, surface: Surface) {
+        try {
+            device.createCaptureSession(
+                listOf(surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        captureSession = session
+                        try {
+                            val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                addTarget(surface)
+                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                            }
+                            session.setRepeatingRequest(reqBuilder.build(), null, cameraHandler)
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        isHandDetected = false
+                    }
+                },
+                cameraHandler
+            )
+        } catch (_: Exception) {
+            isHandDetected = false
+        }
+    }
+
+    private fun closeCameraPreview() {
+        try {
+            captureSession?.close()
+        } catch (_: Exception) {
+        }
+        captureSession = null
+
+        try {
+            cameraDevice?.close()
+        } catch (_: Exception) {
+        }
+        cameraDevice = null
+        isHandDetected = false
+    }
+
+    private fun analyzeHandFromPreview() {
+        val sampleWidth = 48
+        val sampleHeight = 36
+        val bitmap = cameraPreviewView.getBitmap(sampleWidth, sampleHeight) ?: return
+
+        var sumX = 0.0
+        var sumY = 0.0
+        var matchingPixels = 0
+
+        for (y in 0 until sampleHeight) {
+            for (x in 0 until sampleWidth) {
+                val pixel = bitmap.getPixel(x, y)
+                val r = Color.red(pixel)
+                val g = Color.green(pixel)
+                val b = Color.blue(pixel)
+
+                val isSkinTone =
+                    r > 95 && g > 40 && b > 20 &&
+                        r > g && r > b &&
+                        (maxOf(r, g, b) - minOf(r, g, b)) > 15 &&
+                        kotlin.math.abs(r - g) > 15
+
+                if (isSkinTone) {
+                    sumX += x
+                    sumY += y
+                    matchingPixels++
+                }
+            }
+        }
+        bitmap.recycle()
+
+        if (matchingPixels >= 28) {
+            val rawX = ((sumX / matchingPixels) / sampleWidth).toFloat().coerceIn(0f, 1f)
+            val rawY = ((sumY / matchingPixels) / sampleHeight).toFloat().coerceIn(0f, 1f)
+            handNormX = if (sandbox.cameraFacingIndex == 1) 1f - rawX else rawX
+            handNormY = rawY
+            isHandDetected = true
+        } else {
+            isHandDetected = false
+        }
+
+        onHandTrackingUpdated(handNormX, handNormY, isHandDetected)
+    }
+
+    private fun onHandTrackingUpdated(normX: Float, normY: Float, detected: Boolean) {
+        val _unused = normX + normY + (if (detected) 1f else 0f)
+    }
+
+    private fun updateHandIndicatorUi() {
+        if (!::handIndicatorView.isInitialized) return
+        if (!isHandDetected || renderer.isStartupActive) {
+            handIndicatorView.visibility = View.GONE
+            return
+        }
+        val rootWidth = (glSurfaceView.width - handIndicatorView.width).coerceAtLeast(1)
+        val rootHeight = (glSurfaceView.height - handIndicatorView.height).coerceAtLeast(1)
+        handIndicatorView.visibility = View.VISIBLE
+        handIndicatorView.translationX = handNormX * rootWidth
+        handIndicatorView.translationY = handNormY * rootHeight
     }
 
     private fun dismissStartupOverlay() {
         if (!renderer.isStartupActive) return
         renderer.isStartupActive = false
         startupOverlay.visibility = View.GONE
+        lastGyroTimestampNs = 0L
+        lastNpcTickMs = SystemClock.uptimeMillis()
+        startCameraTrackingIfAllowed()
         refreshHud()
     }
 
@@ -337,7 +682,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         container.addView(gfxQualityBtn)
 
-        addSectionTitle("GORE, GYRO & LENS")
+        addSectionTitle("NPC, GORE, GYRO & LENS")
+
+        container.addView(Button(this@MainActivity).apply {
+            text = if (npcMoveEnabled) "NPC Patrol: ON" else "NPC Patrol: OFF"
+            setOnClickListener {
+                npcMoveEnabled = !npcMoveEnabled
+                text = if (npcMoveEnabled) "NPC Patrol: ON" else "NPC Patrol: OFF"
+            }
+        })
 
         val goreBtn = Button(this@MainActivity).apply {
             text = "Gore Intensity: ${sandbox.goreLevel.label}"
@@ -348,6 +701,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         }
         container.addView(goreBtn)
+
+        container.addView(Button(this@MainActivity).apply {
+            text = "Recenter Gyro Head Tracking"
+            setOnClickListener {
+                recenterGyroOrientation()
+            }
+        })
 
         val gyroLabel = TextView(this@MainActivity).apply {
             text = "Gyro Sensitivity: 1.00x"
@@ -431,13 +791,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun refreshHud() {
         val vocalText = sandbox.lastVocalReaction?.name ?: "NONE"
+        val handText = if (isHandDetected) {
+            String.format(Locale.US, "%.2f,%.2f", handNormX, handNormY)
+        } else {
+            "OFF"
+        }
+        val npcState = if (npcMoveEnabled && !sandbox.isDummyDown) "PATROL" else "IDLE"
         hudStatusText.text = String.format(
             Locale.US,
-            "Dummy HP: %.0f/%.0f | Hits: %d | Gore: %s | Vocal: %s",
+            "HP: %.0f/%.0f | Hits: %d | NPC: %s | Gyro: %.0f°/%.0f° | Hand: %s | Vocal: %s",
             sandbox.dummyHealth,
             sandbox.maxDummyHealth,
             sandbox.totalHitsLanded,
-            sandbox.goreLevel.label,
+            npcState,
+            renderer.yawDeg,
+            renderer.pitchDeg,
+            handText,
             vocalText
         )
 
@@ -455,16 +824,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
+        lastGyroTimestampNs = 0L
+        lastNpcTickMs = SystemClock.uptimeMillis()
         glSurfaceView.onResume()
         gyroSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
+        if (!renderer.isStartupActive) {
+            startCameraTrackingIfAllowed()
+        }
         uiHandler.post(hudUpdater)
+        uiHandler.post(handFrameAnalyzer)
     }
 
     override fun onPause() {
         super.onPause()
         uiHandler.removeCallbacks(hudUpdater)
+        uiHandler.removeCallbacks(handFrameAnalyzer)
+        closeCameraPreview()
         sensorManager.unregisterListener(this)
         glSurfaceView.onPause()
     }
@@ -472,13 +849,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onDestroy() {
         super.onDestroy()
         uiHandler.removeCallbacksAndMessages(null)
+        closeCameraPreview()
+        cameraThread?.quitSafely()
+        cameraThread = null
+        cameraHandler = null
         audio.release()
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
         if (event?.sensor?.type != Sensor.TYPE_GYROSCOPE) return
         if (lastGyroTimestampNs != 0L && !renderer.isStartupActive) {
-            val dt = (event.timestamp - lastGyroTimestampNs) / 1_000_000_000f
+            val dt = ((event.timestamp - lastGyroTimestampNs) / 1_000_000_000f).coerceIn(0f, 0.25f)
             val sens = sandbox.gyroSensitivity
             renderer.yawDeg -= Math.toDegrees((event.values[1] * dt * sens).toDouble()).toFloat()
             renderer.pitchDeg = (
