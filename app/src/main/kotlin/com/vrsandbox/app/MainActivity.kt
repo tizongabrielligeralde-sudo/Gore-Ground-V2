@@ -177,7 +177,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setBackgroundColor(Color.BLACK)
         }
 
-        // 1. OpenGL ES 2.0 Stereoscopic VR View
         glSurfaceView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(2)
             setRenderer(renderer)
@@ -191,13 +190,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             )
         )
 
-        // Polygon hand overlay driven by MediaPipe landmarks
         handPolygonView = PolygonHandOverlayView(this).apply {
             visibility = View.GONE
         }
         rootLayout.addView(handPolygonView, FrameLayout.LayoutParams(130, 130))
 
-        // Corner camera preview for MediaPipe hand input
         cameraPreviewView = TextureView(this).apply {
             alpha = 0.7f
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -222,7 +219,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        // 2. Non-Clickable Physical Controller Action Prompt Indicator (Bottom-Center)
         actionPromptBanner = createActionPromptIndicator()
         rootLayout.addView(
             actionPromptBanner,
@@ -235,7 +231,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        // 3. Top-Center Status & Respawn Indicator
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -270,7 +265,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        // 4. Right-Side Menu Toggle & Settings Drawer
         val menuToggleBtn = Button(this).apply {
             text = "MENU"
             setTextColor(Color.WHITE)
@@ -298,7 +292,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        // 5. Startup Splash Overlay
         startupOverlay = createStartupOverlay {
             dismissStartupOverlay()
         }
@@ -863,3 +856,93 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
                     val sens = (value / 100f).coerceAtLeast(0.2f)
                     sandbox.gyroSensitivity = sens
+                    gyroLabel.text = String.format(Locale.US, "Gyro Sensitivity: %.2fx", sens)
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        })
+
+        scroll.addView(container)
+        return scroll
+    }
+
+    private fun refreshHud() {
+        if (!::hudStatusText.isInitialized || !::respawnBannerText.isInitialized) return
+        val handState = if (isHandDetected) {
+            String.format(Locale.US, "HAND(%.2f,%.2f)", handNormX, handNormY)
+        } else {
+            "HAND:NONE"
+        }
+        val npcState = if (sandbox.isDummyDown) "NPC:DOWN" else if (npcMoveEnabled) "NPC:PATROL" else "NPC:IDLE"
+        hudStatusText.text =
+            "PAD:$connectedControllerName | WPN:${selectedWeapon.displayName} | $npcState | $handState"
+
+        if (sandbox.isDummyDown) {
+            respawnBannerText.visibility = View.VISIBLE
+            respawnBannerText.text = "TARGET DOWN"
+        } else {
+            respawnBannerText.visibility = View.GONE
+        }
+    }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (event == null || event.sensor?.type != Sensor.TYPE_GYROSCOPE) return
+        if (renderer.isStartupActive) {
+            lastGyroTimestampNs = event.timestamp
+            return
+        }
+        if (lastGyroTimestampNs != 0L) {
+            val dt = ((event.timestamp - lastGyroTimestampNs) / 1_000_000_000f).coerceIn(0f, 0.1f)
+            val degPerSec = 57.29578f * sandbox.gyroSensitivity
+            renderer.yawDeg -= event.values[1] * degPerSec * dt
+            renderer.pitchDeg -= event.values[0] * degPerSec * dt
+            renderer.rollDeg -= event.values[2] * degPerSec * dt
+        }
+        lastGyroTimestampNs = event.timestamp
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+
+    override fun onResume() {
+        super.onResume()
+        glSurfaceView.onResume()
+        gyroSensor?.let {
+            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+        lastGyroTimestampNs = 0L
+        lastNpcTickMs = SystemClock.uptimeMillis()
+        if (!renderer.isStartupActive && hasCameraPermission()) {
+            ensureCameraThread()
+            if (cameraPreviewView.isAvailable) {
+                openCameraPreview()
+            }
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        sensorManager.unregisterListener(this)
+        closeCameraPreview()
+        glSurfaceView.onPause()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        uiHandler.removeCallbacks(hudUpdater)
+        uiHandler.removeCallbacks(handFrameAnalyzer)
+        closeCameraPreview()
+        try {
+            mediaPipeHandTracker?.close()
+        } catch (_: Throwable) {
+        }
+        mediaPipeHandTracker = null
+        try {
+            cameraThread?.quitSafely()
+        } catch (_: Throwable) {
+        }
+        cameraThread = null
+        cameraHandler = null
+    }
+}
