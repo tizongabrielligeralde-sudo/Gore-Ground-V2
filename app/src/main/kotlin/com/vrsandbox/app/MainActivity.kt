@@ -48,7 +48,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private val audio = StartupAudio()
     private val sandbox = PhysicsSandboxEngine(audio)
-    private val renderer = VRRenderer(sandbox, this)
+    private val renderer = VRRenderer(sandbox)
 
     private lateinit var startupOverlay: FrameLayout
     private lateinit var hudStatusText: TextView
@@ -481,7 +481,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
         if (!isController) return super.onGenericMotionEvent(event)
 
-        // Left Joystick (AXIS_X / AXIS_Y) primary, D-Pad hat fallback
         val leftStickX = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_X))
         val leftStickY = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_Y))
         val hatX = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_HAT_X), 0.1f)
@@ -567,11 +566,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val nextWeapon = nextWeaponType().displayName
             actionPromptText.setTextColor(Color.rgb(255, 215, 120))
             actionPromptText.text =
-                "[L-Stick] Move  •  [$grabBtn] ${ControllerKeybindManager.GameAction.GRAB_WEAPON.label} ($nextWeapon)  •  [$strikeBtn] ${ControllerKeybindManager.GameAction.STRIKE.label}"
+                "[L-Stick] Move  •  [$grabBtn] ${ControllerKeybindManager.GameAction.GRAB_WEAPON.label} ($nextWeapon)  •  [$strikeBtn]${ControllerKeybindManager.GameAction.STRIKE.label}"
         } else {
             actionPromptText.setTextColor(Color.rgb(200, 220, 245))
             actionPromptText.text =
-                "[L-Stick] Move  •  [$strikeBtn] ${ControllerKeybindManager.GameAction.STRIKE.label}"
+                "[L-Stick] Move  •  [$strikeBtn]${ControllerKeybindManager.GameAction.STRIKE.label}"
         }
     }
 
@@ -784,10 +783,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         for (action in ControllerKeybindManager.GameAction.entries) {
             val initialCode = ControllerKeybindManager.getKeyCode(action)
             container.addView(Button(this@MainActivity).apply {
-                text = "${action.label}: ${ControllerKeybindManager.keyName(initialCode)}"
+                text = "${action.label}:${ControllerKeybindManager.keyName(initialCode)}"
                 setOnClickListener {
                     val updatedCode = ControllerKeybindManager.cycleKeyCode(this@MainActivity, action)
-                    text = "${action.label}: ${ControllerKeybindManager.keyName(updatedCode)}"
+                    text = "${action.label}:${ControllerKeybindManager.keyName(updatedCode)}"
                     updateActionPromptIndicator()
                     refreshHud()
                 }
@@ -864,154 +863,3 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
                     val sens = (value / 100f).coerceAtLeast(0.2f)
                     sandbox.gyroSensitivity = sens
-                    gyroLabel.text = String.format(Locale.US, "Gyro Sensitivity: %.2fx", sens)
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-            })
-        })
-
-        val lensLabel = TextView(this@MainActivity).apply {
-            text = "Lens IPD: 64mm | FOV: 92°"
-            setTextColor(Color.WHITE)
-            setPadding(0, 8, 0, 2)
-        }
-        container.addView(lensLabel)
-
-        container.addView(SeekBar(this@MainActivity).apply {
-            max = 40
-            progress = 20
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
-                    val ipdMm = 54 + value
-                    sandbox.lensIpdMeters = ipdMm / 1000f
-                    sandbox.lensFovDegrees = (82 + (value * 0.5f)).coerceIn(75f, 110f)
-                    lensLabel.text = String.format(
-                        Locale.US,
-                        "Lens IPD: %dmm | FOV: %.0f°",
-                        ipdMm,
-                        sandbox.lensFovDegrees
-                    )
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-            })
-        })
-
-        addSectionTitle("WEAPONS & DUMMY")
-
-        container.addView(Button(this@MainActivity).apply {
-            text = "Clear Equipped / Dropped Weapons"
-            setTextColor(Color.rgb(255, 140, 140))
-            setOnClickListener {
-                sandbox.clearWeapons()
-            }
-        })
-
-        container.addView(Button(this@MainActivity).apply {
-            text = "Respawn Dummy Now"
-            setOnClickListener {
-                sandbox.respawnDummy()
-                refreshHud()
-            }
-        })
-
-        scroll.addView(container)
-        return scroll
-    }
-
-    private fun refreshHud() {
-        val vocalText = sandbox.lastVocalReaction?.name ?: "NONE"
-        val mpStatus = when {
-            mediaPipeHandTracker?.isReady() != true -> "NO_MODEL"
-            isHandDetected -> String.format(Locale.US, "%.2f,%.2f", handNormX, handNormY)
-            else -> "READY"
-        }
-        val npcState = if (npcMoveEnabled && !sandbox.isDummyDown) "PATROL" else "IDLE"
-        val tableState = if (isNearSpawnTable()) "NEAR" else "AWAY"
-        val strikeKey = ControllerKeybindManager.keyName(
-            ControllerKeybindManager.getKeyCode(ControllerKeybindManager.GameAction.STRIKE)
-        )
-        hudStatusText.text = String.format(
-            Locale.US,
-            "HP: %.0f/%.0f | Hits: %d | NPC: %s | Table: %s | Wpn: %s | Pad: %s [%s] | MP: %s | Gyro: %.0f°/%.0f° | Vocal: %s",
-            sandbox.dummyHealth,
-            sandbox.maxDummyHealth,
-            sandbox.totalHitsLanded,
-            npcState,
-            tableState,
-            selectedWeapon.displayName,
-            connectedControllerName,
-            strikeKey,
-            mpStatus,
-            renderer.yawDeg,
-            renderer.pitchDeg,
-            vocalText
-        )
-
-        if (sandbox.isDummyDown) {
-            respawnBannerText.visibility = View.VISIBLE
-            respawnBannerText.text = String.format(
-                Locale.US,
-                "DUMMY DOWN • RESPAWNING IN %.1fs",
-                sandbox.respawnTimer
-            )
-        } else {
-            respawnBannerText.visibility = View.GONE
-        }
-    }
-
-    override fun onResume() {
-        super.onResume()
-        lastGyroTimestampNs = 0L
-        lastNpcTickMs = SystemClock.uptimeMillis()
-        glSurfaceView.onResume()
-        gyroSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
-        if (!renderer.isStartupActive) {
-            startCameraTrackingIfAllowed()
-        }
-        uiHandler.post(hudUpdater)
-        uiHandler.post(handFrameAnalyzer)
-    }
-
-    override fun onPause() {
-        super.onPause()
-        uiHandler.removeCallbacks(hudUpdater)
-        uiHandler.removeCallbacks(handFrameAnalyzer)
-        closeCameraPreview()
-        sensorManager.unregisterListener(this)
-        glSurfaceView.onPause()
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        uiHandler.removeCallbacksAndMessages(null)
-        closeCameraPreview()
-        cameraThread?.quitSafely()
-        cameraThread = null
-        cameraHandler = null
-        mediaPipeHandTracker?.close()
-        mediaPipeHandTracker = null
-        audio.release()
-    }
-
-    override fun onSensorChanged(event: SensorEvent?) {
-        if (event?.sensor?.type != Sensor.TYPE_GYROSCOPE) return
-        if (lastGyroTimestampNs != 0L && !renderer.isStartupActive) {
-            val dt = ((event.timestamp - lastGyroTimestampNs) / 1_000_000_000f).coerceIn(0f, 0.25f)
-            val sens = sandbox.gyroSensitivity
-            renderer.yawDeg -= Math.toDegrees((event.values[1] * dt * sens).toDouble()).toFloat()
-            renderer.pitchDeg = (
-                renderer.pitchDeg + Math.toDegrees((event.values[0] * dt * sens).toDouble()).toFloat()
-            ).coerceIn(-80f, 80f)
-            renderer.rollDeg = (
-                renderer.rollDeg + Math.toDegrees((event.values[2] * dt * sens).toDouble()).toFloat()
-            ).coerceIn(-45f, 45f)
-        }
-        lastGyroTimestampNs = event.timestamp
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-}
