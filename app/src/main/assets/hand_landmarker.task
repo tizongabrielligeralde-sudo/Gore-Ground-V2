@@ -1,0 +1,5 @@
+      - name: Download MediaPipe Hand Landmarker model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fSL "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task" \
+            -o app/src/main/assets/hand_landmarker.task
