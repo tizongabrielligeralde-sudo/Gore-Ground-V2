@@ -124,6 +124,19 @@ class PhysicsSandboxEngine(
         }
     }
 
+    fun step(dt: Float) {
+        val damping = (1f - 3.5f * dt).coerceIn(0f, 1f)
+        npcVelX *= damping
+        npcVelZ *= damping
+        dummyVelX = npcVelX
+        dummyVelZ = npcVelZ
+
+        npcX += npcVelX * dt
+        npcZ += npcVelZ * dt
+        dummyX = npcX
+        dummyZ = npcZ
+    }
+
     fun resetDummy() {
         dummyHealth = 100f
         isDummyDown = false
@@ -137,17 +150,4 @@ class PhysicsSandboxEngine(
         dummyVelZ = 0f
         lastReaction = StartupAudio.VocalReaction.IDLE
     }
-}
-
-fun step(dt: Float) {
-    val damping = (1f - 3.5f * dt).coerceIn(0f, 1f)
-    npcVelX *= damping
-    npcVelZ *= damping
-    dummyVelX = npcVelX
-    dummyVelZ = npcVelZ
-
-    npcX += npcVelX * dt
-    npcZ += npcVelZ * dt
-    dummyX = npcX
-    dummyZ = npcZ
 }
