@@ -123,10 +123,12 @@ class MainActivity : ComponentActivity() {
                 handOverlayView = PolygonHandOverlayView(this)
             }
             if (handTracker == null) {
-                handTracker = MediaPipeHandTracker(this)
+                handTracker = MediaPipeHandTracker(this) { _ ->
+                    // Handle hand-tracking landmarks/result here
+                }
             }
         } catch (_: Throwable) {
-            // Keep core VR sandbox running even if an optional tracker constructor differs
+            // Keep core VR sandbox running even if an optional constructor differs
         }
     }
 
