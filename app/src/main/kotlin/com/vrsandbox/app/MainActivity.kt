@@ -111,12 +111,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         internal set
 
     @Volatile
-    var currentWeaponMeshBuffers: WeaponPolygonMesh.MeshBuffers =
+    var currentWeaponMeshBuffers: Any =
         WeaponPolygonMesh.buildBuffers(WeaponPolygonMesh.weaponParts(selectedWeapon.name))
         internal set
 
     @Volatile
-    var currentWeaponTableMeshBuffers: WeaponTableMesh.MeshBuffers =
+    var currentWeaponTableMeshBuffers: Any =
         WeaponTableMesh.buildBuffers(WeaponTableMesh.tableParts(spawnTableX, 0f, spawnTableZ))
         internal set
 
