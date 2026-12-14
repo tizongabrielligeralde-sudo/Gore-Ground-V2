@@ -30,7 +30,6 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -55,7 +54,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var hudStatusText: TextView
     private lateinit var respawnBannerText: TextView
     private lateinit var menuScrollView: ScrollView
-    private lateinit var weaponTableBar: HorizontalScrollView
+    private lateinit var actionPromptBanner: LinearLayout
+    private lateinit var actionPromptText: TextView
     private lateinit var handPolygonView: PolygonHandOverlayView
     private lateinit var cameraPreviewView: TextureView
 
@@ -132,7 +132,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             stepPlayerAndNpc()
             rebuildMeshes()
             updateHandIndicatorUi()
-            updateWeaponTableVisibility()
+            updateActionPromptIndicator()
             refreshHud()
             uiHandler.postDelayed(this, 100L)
         }
@@ -222,10 +222,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        // 2. Spawn Weapon Table Pickup Bar (appears when near spawn table or toggled)
-        weaponTableBar = createSpawnWeaponTableBar()
+        // 2. Non-Clickable Physical Controller Action Prompt Indicator (Bottom-Center)
+        actionPromptBanner = createActionPromptIndicator()
         rootLayout.addView(
-            weaponTableBar,
+            actionPromptBanner,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
@@ -481,13 +481,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
         if (!isController) return super.onGenericMotionEvent(event)
 
-        val lx = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_X))
-        val ly = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_Y))
+        // Left Joystick (AXIS_X / AXIS_Y) primary, D-Pad hat fallback
+        val leftStickX = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_X))
+        val leftStickY = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_Y))
         val hatX = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_HAT_X), 0.1f)
         val hatY = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_HAT_Y), 0.1f)
 
-        val moveX = if (abs(lx) > 0f) lx else hatX
-        val moveY = if (abs(ly) > 0f) -ly else -hatY
+        val moveX = if (abs(leftStickX) > 0f) leftStickX else hatX
+        val moveY = if (abs(leftStickY) > 0f) -leftStickY else -hatY
 
         sandbox.joystickX = moveX
         sandbox.joystickY = moveY
@@ -515,43 +516,63 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         return super.onKeyDown(keyCode, event)
     }
 
-    private fun grabNearestTableWeapon() {
-        if (!isNearSpawnTable()) return
+    private fun nextWeaponType(): PhysicsSandboxEngine.WeaponType {
         val weapons = PhysicsSandboxEngine.WeaponType.entries
         val nextIndex = (weapons.indexOf(selectedWeapon) + 1) % weapons.size
-        equipWeaponFromTable(weapons[nextIndex])
+        return weapons[nextIndex]
     }
 
-    private fun createSpawnWeaponTableBar(): HorizontalScrollView {
-        val bar = HorizontalScrollView(this@MainActivity).apply {
-            setBackgroundColor(Color.argb(215, 28, 22, 18))
-            setPadding(14, 10, 14, 10)
-        }
+    private fun grabNearestTableWeapon() {
+        if (!isNearSpawnTable()) return
+        equipWeaponFromTable(nextWeaponType())
+    }
 
-        val row = LinearLayout(this@MainActivity).apply {
+    private fun createActionPromptIndicator(): LinearLayout {
+        val banner = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.argb(205, 18, 22, 32))
+            setPadding(22, 12, 22, 12)
+            isClickable = false
+            isFocusable = false
         }
 
-        row.addView(TextView(this@MainActivity).apply {
-            text = "SPAWN TABLE: "
-            textSize = 12f
-            setTextColor(Color.rgb(235, 190, 130))
-            setPadding(4, 0, 10, 0)
-        })
-
-        for (wType in PhysicsSandboxEngine.WeaponType.entries) {
-            row.addView(Button(this@MainActivity).apply {
-                text = "Take ${wType.displayName}"
-                textSize = 12f
-                setOnClickListener {
-                    equipWeaponFromTable(wType)
-                }
-            })
+        actionPromptText = TextView(this@MainActivity).apply {
+            textSize = 13f
+            setTextColor(Color.rgb(245, 220, 150))
+            isClickable = false
+            isFocusable = false
         }
 
-        bar.addView(row)
-        return bar
+        banner.addView(actionPromptText)
+        return banner
+    }
+
+    private fun updateActionPromptIndicator() {
+        if (!::actionPromptBanner.isInitialized || !::actionPromptText.isInitialized) return
+        if (renderer.isStartupActive) {
+            actionPromptBanner.visibility = View.GONE
+            return
+        }
+
+        val strikeBtn = ControllerKeybindManager.keyName(
+            ControllerKeybindManager.getKeyCode(ControllerKeybindManager.GameAction.STRIKE)
+        )
+        val grabBtn = ControllerKeybindManager.keyName(
+            ControllerKeybindManager.getKeyCode(ControllerKeybindManager.GameAction.GRAB_WEAPON)
+        )
+
+        actionPromptBanner.visibility = View.VISIBLE
+        if (isNearSpawnTable()) {
+            val nextWeapon = nextWeaponType().displayName
+            actionPromptText.setTextColor(Color.rgb(255, 215, 120))
+            actionPromptText.text =
+                "[L-Stick] Move  •  [$grabBtn] ${ControllerKeybindManager.GameAction.GRAB_WEAPON.label} ($nextWeapon)  •  [$strikeBtn] ${ControllerKeybindManager.GameAction.STRIKE.label}"
+        } else {
+            actionPromptText.setTextColor(Color.rgb(200, 220, 245))
+            actionPromptText.text =
+                "[L-Stick] Move  •  [$strikeBtn] ${ControllerKeybindManager.GameAction.STRIKE.label}"
+        }
     }
 
     private fun equipWeaponFromTable(wType: PhysicsSandboxEngine.WeaponType) {
@@ -561,6 +582,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             sandbox.spawnWeapon(wType)
         } catch (_: Exception) {
         }
+        updateActionPromptIndicator()
         refreshHud()
     }
 
@@ -568,12 +590,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val dx = playerWorldX - spawnTableX
         val dz = playerWorldZ - spawnTableZ
         return kotlin.math.hypot(dx.toDouble(), dz.toDouble()) <= 3.2
-    }
-
-    private fun updateWeaponTableVisibility() {
-        if (!::weaponTableBar.isInitialized) return
-        weaponTableBar.visibility =
-            if (!renderer.isStartupActive && isNearSpawnTable()) View.VISIBLE else View.GONE
     }
 
     private fun triggerSafeStrike() {
@@ -700,6 +716,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         lastGyroTimestampNs = 0L
         lastNpcTickMs = SystemClock.uptimeMillis()
         startCameraTrackingIfAllowed()
+        updateActionPromptIndicator()
         refreshHud()
     }
 
@@ -771,6 +788,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 setOnClickListener {
                     val updatedCode = ControllerKeybindManager.cycleKeyCode(this@MainActivity, action)
                     text = "${action.label}: ${ControllerKeybindManager.keyName(updatedCode)}"
+                    updateActionPromptIndicator()
                     refreshHud()
                 }
             })
@@ -880,15 +898,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             })
         })
 
-        addSectionTitle("SPAWN TABLE & DUMMY")
-
-        container.addView(Button(this@MainActivity).apply {
-            text = "Toggle Spawn Table Bar"
-            setOnClickListener {
-                weaponTableBar.visibility =
-                    if (weaponTableBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-            }
-        })
+        addSectionTitle("WEAPONS & DUMMY")
 
         container.addView(Button(this@MainActivity).apply {
             text = "Clear Equipped / Dropped Weapons"
