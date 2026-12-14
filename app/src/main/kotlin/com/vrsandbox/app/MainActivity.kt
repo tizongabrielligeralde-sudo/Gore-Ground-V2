@@ -3,8 +3,13 @@ package com.vrsandbox.app
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.SurfaceTexture
+import android.graphics.drawable.Drawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -203,11 +208,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         openCameraPreview()
                     }
                 }
+
                 override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = Unit
+
                 override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                     closeCameraPreview()
                     return true
                 }
+
                 override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
             }
         }
@@ -293,7 +301,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         )
 
         startupOverlay = createStartupOverlay {
-            dismissStartupOverlay()
+            showStartupMenuPhase()
         }
         rootLayout.addView(
             startupOverlay,
@@ -314,7 +322,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         rebuildMeshes()
         renderer.isStartupActive = true
         audio.playStartupChime()
-        uiHandler.postDelayed({ dismissStartupOverlay() }, 1800L)
+        uiHandler.postDelayed({ showStartupMenuPhase() }, 2200L)
         uiHandler.post(hudUpdater)
         uiHandler.post(handFrameAnalyzer)
     }
@@ -701,7 +709,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         refreshHud()
     }
 
-    private fun dismissStartupOverlay() {
+    private fun showStartupMenuPhase() {
+        if (!renderer.isStartupActive) return
+        startupOverlay.visibility = View.GONE
+        menuScrollView.visibility = View.VISIBLE
+        refreshHud()
+    }
+
+    private fun enterGameplayFromMenu() {
+        menuScrollView.visibility = View.GONE
         if (!renderer.isStartupActive) return
         renderer.isStartupActive = false
         startupOverlay.visibility = View.GONE
@@ -712,11 +728,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         refreshHud()
     }
 
-    private fun createStartupOverlay(onEnter: () -> Unit): FrameLayout {
+    private fun createStartupOverlay(onSkipToMenu: () -> Unit): FrameLayout {
         return FrameLayout(this@MainActivity).apply {
             setBackgroundColor(Color.rgb(8, 10, 18))
             isClickable = true
-            setOnClickListener { onEnter() }
+            setOnClickListener { onSkipToMenu() }
 
             val box = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -724,20 +740,64 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 setPadding(32, 32, 32, 32)
             }
 
-            val titleView = TextView(this@MainActivity).apply {
-                text = "VR SANDBOX"
-                textSize = 26f
-                setTextColor(Color.rgb(138, 180, 248))
+            val geminiLogoView = View(this@MainActivity).apply {
+                background = object : Drawable() {
+                    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        style = Paint.Style.FILL
+                        color = Color.rgb(120, 165, 255)
+                    }
+
+                    override fun draw(canvas: Canvas) {
+                        val w = bounds.width().toFloat()
+                        val h = bounds.height().toFloat()
+                        val cx = w * 0.5f
+                        val cy = h * 0.5f
+                        val outerR = minOf(w, h) * 0.48f
+                        val innerR = outerR * 0.22f
+
+                        val path = Path().apply {
+                            moveTo(cx, cy - outerR)
+                            quadTo(cx, cy - innerR, cx + outerR, cy)
+                            quadTo(cx + innerR, cy, cx, cy + outerR)
+                            quadTo(cx, cy + innerR, cx - outerR, cy)
+                            quadTo(cx - innerR, cy, cx, cy - outerR)
+                            close()
+                        }
+                        canvas.drawPath(path, paint)
+                    }
+
+                    override fun setAlpha(alpha: Int) {
+                        paint.alpha = alpha
+                    }
+
+                    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+                        paint.colorFilter = colorFilter
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+                }
+            }
+            box.addView(geminiLogoView, LinearLayout.LayoutParams(128, 128).apply {
                 gravity = Gravity.CENTER
+            })
+
+            val titleView = TextView(this@MainActivity).apply {
+                text = "GEMINI"
+                textSize = 26f
+                letterSpacing = 0.18f
+                setTextColor(Color.rgb(168, 199, 250))
+                gravity = Gravity.CENTER
+                setPadding(0, 14, 0, 0)
             }
             box.addView(titleView)
 
             val subtitleView = TextView(this@MainActivity).apply {
-                text = "Tap to enter Arena"
-                textSize = 14f
-                setTextColor(Color.rgb(200, 210, 230))
+                text = "Loading Menu..."
+                textSize = 13f
+                setTextColor(Color.rgb(185, 198, 224))
                 gravity = Gravity.CENTER
-                setPadding(0, 12, 0, 0)
+                setPadding(0, 8, 0, 0)
             }
             box.addView(subtitleView)
 
@@ -754,13 +814,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun createSettingsMenu(): ScrollView {
         val scroll = ScrollView(this@MainActivity).apply {
-            setBackgroundColor(Color.argb(225, 16, 20, 30))
+            setBackgroundColor(Color.argb(235, 16, 20, 30))
             setPadding(20, 20, 20, 20)
         }
 
         val container = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
         }
+
+        val playBtn = Button(this@MainActivity).apply {
+            text = "▶ PLAY / ENTER ARENA"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.rgb(38, 122, 74))
+            setOnClickListener {
+                enterGameplayFromMenu()
+            }
+        }
+        container.addView(playBtn)
 
         fun addSectionTitle(titleText: String) {
             container.addView(TextView(this@MainActivity).apply {
