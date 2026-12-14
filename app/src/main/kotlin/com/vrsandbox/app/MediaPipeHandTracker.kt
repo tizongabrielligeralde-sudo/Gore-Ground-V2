@@ -4,10 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
 import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
+import kotlin.math.hypot
 
 class MediaPipeHandTracker(
     context: Context,
@@ -51,13 +53,12 @@ class MediaPipeHandTracker(
     }
 
     private fun handleLandmarkResult(result: HandLandmarkerResult) {
-        val landmarks = result.landmarks().firstOrNull()
+        val landmarks: List<NormalizedLandmark>? = result.landmarks().firstOrNull()
         if (landmarks.isNullOrEmpty()) {
             onResult(0.5f, 0.5f, 0.35f, false)
             return
         }
 
-        // Index 9 = middle finger MCP (stable palm center); Index 12 = middle tip; Index 0 = wrist
         val palm = landmarks.getOrElse(9) { landmarks[0] }
         val wrist = landmarks[0]
         val middleTip = landmarks.getOrElse(12) { palm }
@@ -65,20 +66,22 @@ class MediaPipeHandTracker(
         val cx = palm.x().coerceIn(0f, 1f)
         val cy = palm.y().coerceIn(0f, 1f)
 
-        val span = kotlin.math.hypot(
-            (middleTip.x() - wrist.x()).toDouble(),
-            (middleTip.y() - wrist.y()).toDouble()
-        ).toFloat()
+        val dx = (middleTip.x() - wrist.x()).toDouble()
+        val dy = (middleTip.y() - wrist.y()).toDouble()
+        val span = hypot(dx, dy).toFloat()
         val openness = ((span - 0.10f) / 0.25f).coerceIn(0.15f, 1.0f)
 
         onResult(cx, cy, openness, true)
     }
 
     fun close() {
-        try {
-            handLandmarker?.close()
-        } catch (_: Exception) {
-        }
+        val current = handLandmarker
         handLandmarker = null
+        if (current != null) {
+            try {
+                current.close()
+            } catch (_: Exception) {
+            }
+        }
     }
 }
