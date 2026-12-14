@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.SurfaceTexture
-import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -22,6 +21,8 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -29,6 +30,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -37,6 +39,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.util.Locale
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
 
@@ -52,6 +55,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var hudStatusText: TextView
     private lateinit var respawnBannerText: TextView
     private lateinit var menuScrollView: ScrollView
+    private lateinit var weaponTableBar: HorizontalScrollView
     private lateinit var handPolygonView: PolygonHandOverlayView
     private lateinit var cameraPreviewView: TextureView
 
@@ -66,11 +70,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastNpcTickMs: Long = 0L
     private var lastGestureStrikeMs: Long = 0L
     private var npcElapsedSec: Float = 0f
+    private var playerWorldX: Float = 0f
+    private var playerWorldZ: Float = 0f
     private var npcWorldX: Float = 0f
     private var npcWorldZ: Float = -3.5f
     private var npcMoveEnabled: Boolean = true
     private var gestureStrikeEnabled: Boolean = true
     private var selectedWeapon: PhysicsSandboxEngine.WeaponType = PhysicsSandboxEngine.WeaponType.BLADE
+    private var connectedControllerName: String = "NONE"
+
+    private val spawnTableX = 0f
+    private val spawnTableZ = -1.85f
 
     private var handNormX: Float = 0.5f
     private var handNormY: Float = 0.5f
@@ -93,6 +103,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         WeaponPolygonMesh.buildBuffers(WeaponPolygonMesh.weaponParts(selectedWeapon.name))
         private set
 
+    @Volatile
+    var currentWeaponTableMeshBuffers: PolygonAnatomyMesh.MeshBuffers =
+        WeaponTableMesh.buildBuffers(WeaponTableMesh.tableParts(spawnTableX, 0f, spawnTableZ))
+        private set
+
     private val requestCameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (granted) {
@@ -105,10 +120,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private val hudUpdater = object : Runnable {
         override fun run() {
+            detectConnectedController()
             syncCameraSettingsIfChanged()
-            stepNpcMovement()
+            stepPlayerAndNpc()
             rebuildAnatomyMeshes()
             updateHandIndicatorUi()
+            updateWeaponTableVisibility()
             refreshHud()
             uiHandler.postDelayed(this, 100L)
         }
@@ -126,6 +143,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        ControllerKeybindManager.load(this)
 
         val rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -176,13 +194,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        // 2. Left Virtual Joystick (Bottom-Left)
-        val joystickView = createLeftJoystickView()
+        // 2. Spawn Weapon Table Pickup Bar (appears when near spawn table or toggled)
+        weaponTableBar = createSpawnWeaponTableBar()
         rootLayout.addView(
-            joystickView,
-            FrameLayout.LayoutParams(240, 240).apply {
-                gravity = Gravity.BOTTOM or Gravity.START
-                setMargins(36, 36, 36, 36)
+            weaponTableBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = 28
             }
         )
 
@@ -221,25 +242,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        // 4. Right-Side Action Controls: Strike + Menu Toggle + Settings/Weapon Drawer
-        val actionColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
-        }
-
-        val strikeBtn = Button(this).apply {
-            text = "STRIKE"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.rgb(185, 38, 38))
-            setOnClickListener {
-                triggerSafeStrike()
-                refreshHud()
-            }
-        }
-        actionColumn.addView(strikeBtn, LinearLayout.LayoutParams(190, 96).apply {
-            bottomMargin = 14
-        })
-
+        // 4. Right-Side Menu Toggle & Settings Drawer (no virtual gamepad)
         val menuToggleBtn = Button(this).apply {
             text = "MENU"
             setTextColor(Color.WHITE)
@@ -249,24 +252,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     if (menuScrollView.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             }
         }
-        actionColumn.addView(menuToggleBtn, LinearLayout.LayoutParams(190, 84))
-
         rootLayout.addView(
-            actionColumn,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
+            menuToggleBtn,
+            FrameLayout.LayoutParams(190, 84).apply {
                 gravity = Gravity.BOTTOM or Gravity.END
                 setMargins(24, 24, 24, 24)
             }
         )
 
-        menuScrollView = createSettingsAndWeaponMenu()
+        menuScrollView = createSettingsMenu()
         menuScrollView.visibility = View.GONE
         rootLayout.addView(
             menuScrollView,
-            FrameLayout.LayoutParams(440, FrameLayout.LayoutParams.MATCH_PARENT).apply {
+            FrameLayout.LayoutParams(450, FrameLayout.LayoutParams.MATCH_PARENT).apply {
                 gravity = Gravity.TOP or Gravity.END
                 setMargins(16, 16, 224, 16)
             }
@@ -290,6 +288,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
+        detectConnectedController()
         lastNpcTickMs = SystemClock.uptimeMillis()
         rebuildAnatomyMeshes()
         renderer.isStartupActive = true
@@ -299,20 +298,144 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         uiHandler.post(handFrameAnalyzer)
     }
 
+    private fun detectConnectedController() {
+        val ids = InputDevice.getDeviceIds()
+        for (id in ids) {
+            val dev = InputDevice.getDevice(id) ?: continue
+            val sources = dev.sources
+            if ((sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                (sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            ) {
+                connectedControllerName = dev.name.take(18)
+                return
+            }
+        }
+        connectedControllerName = "NONE"
+    }
+
+    private fun applyDeadzone(raw: Float, deadzone: Float = 0.18f): Float {
+        return if (abs(raw) < deadzone) 0f else raw.coerceIn(-1f, 1f)
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent?): Boolean {
+        if (event == null || renderer.isStartupActive) return super.onGenericMotionEvent(event)
+        val isController = (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK ||
+            (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+        if (!isController) return super.onGenericMotionEvent(event)
+
+        val lx = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_X))
+        val ly = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_Y))
+        val hatX = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_HAT_X), 0.1f)
+        val hatY = applyDeadzone(event.getAxisValue(MotionEvent.AXIS_HAT_Y), 0.1f)
+
+        val moveX = if (abs(lx) > 0f) lx else hatX
+        val moveY = if (abs(ly) > 0f) -ly else -hatY
+
+        sandbox.joystickX = moveX
+        sandbox.joystickY = moveY
+        return true
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (event != null && event.repeatCount > 0) return true
+        val action = ControllerKeybindManager.actionForKeyCode(keyCode)
+        if (action != null && !renderer.isStartupActive) {
+            when (action) {
+                ControllerKeybindManager.GameAction.STRIKE -> {
+                    triggerSafeStrike()
+                    refreshHud()
+                }
+                ControllerKeybindManager.GameAction.GRAB_WEAPON -> {
+                    grabNearestTableWeapon()
+                }
+                ControllerKeybindManager.GameAction.RECENTER_GYRO -> {
+                    recenterGyroOrientation()
+                }
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun grabNearestTableWeapon() {
+        if (!isNearSpawnTable()) return
+        val weapons = PhysicsSandboxEngine.WeaponType.entries
+        val nextIndex = (weapons.indexOf(selectedWeapon) + 1) % weapons.size
+        equipWeaponFromTable(weapons[nextIndex])
+    }
+
+    private fun createSpawnWeaponTableBar(): HorizontalScrollView {
+        val bar = HorizontalScrollView(this@MainActivity).apply {
+            setBackgroundColor(Color.argb(215, 28, 22, 18))
+            setPadding(14, 10, 14, 10)
+        }
+
+        val row = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        row.addView(TextView(this@MainActivity).apply {
+            text = "SPAWN TABLE: "
+            textSize = 12f
+            setTextColor(Color.rgb(235, 190, 130))
+            setPadding(4, 0, 10, 0)
+        })
+
+        for (wType in PhysicsSandboxEngine.WeaponType.entries) {
+            row.addView(Button(this@MainActivity).apply {
+                text = "Take ${wType.displayName}"
+                textSize = 12f
+                setOnClickListener {
+                    equipWeaponFromTable(wType)
+                }
+            })
+        }
+
+        bar.addView(row)
+        return bar
+    }
+
+    private fun equipWeaponFromTable(wType: PhysicsSandboxEngine.WeaponType) {
+        selectedWeapon = wType
+        rebuildAnatomyMeshes()
+        try {
+            sandbox.spawnWeapon(wType)
+        } catch (_: Exception) {
+        }
+        refreshHud()
+    }
+
+    private fun isNearSpawnTable(): Boolean {
+        val dx = playerWorldX - spawnTableX
+        val dz = playerWorldZ - spawnTableZ
+        return kotlin.math.hypot(dx.toDouble(), dz.toDouble()) <= 3.2
+    }
+
+    private fun updateWeaponTableVisibility() {
+        if (!::weaponTableBar.isInitialized) return
+        weaponTableBar.visibility =
+            if (!renderer.isStartupActive && isNearSpawnTable()) View.VISIBLE else View.GONE
+    }
+
     private fun triggerSafeStrike() {
         try {
             sandbox.performStrike(renderer.yawDeg, selectedWeapon)
         } catch (_: Exception) {
-            // Prevents crash if strike math hits an uninitialized or downed state
         }
     }
 
-    private fun stepNpcMovement() {
+    private fun stepPlayerAndNpc() {
         val nowMs = SystemClock.uptimeMillis()
         val dt = ((nowMs - lastNpcTickMs) / 1000f).coerceIn(0f, 0.25f)
         lastNpcTickMs = nowMs
 
-        // Sync from existing sandbox coordinates if present
+        if (!renderer.isStartupActive) {
+            val moveSpeed = 2.8f
+            playerWorldX += sandbox.joystickX * moveSpeed * dt
+            playerWorldZ -= sandbox.joystickY * moveSpeed * dt
+        }
+
         readFloatFieldIfPresent(sandbox, "npcX")?.let { npcWorldX = it }
         readFloatFieldIfPresent(sandbox, "dummyX")?.let { npcWorldX = it }
         readFloatFieldIfPresent(sandbox, "npcZ")?.let { npcWorldZ = it }
@@ -367,6 +490,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 x = 0.25f,
                 y = -0.22f,
                 z = -0.95f
+            )
+        )
+
+        currentWeaponTableMeshBuffers = WeaponTableMesh.buildBuffers(
+            WeaponTableMesh.tableParts(
+                x = spawnTableX - playerWorldX,
+                y = 0f,
+                z = spawnTableZ - playerWorldZ
             )
         )
     }
@@ -570,7 +701,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val targetX = if (sandbox.cameraFacingIndex == 1) 1f - rawX else rawX
             val targetY = rawY
 
-            // Smooth hand position to reduce camera jitter
             val smoothAlpha = 0.35f
             handNormX = if (isHandDetected) handNormX + (targetX - handNormX) * smoothAlpha else targetX
             handNormY = if (isHandDetected) handNormY + (targetY - handNormY) * smoothAlpha else targetY
@@ -656,58 +786,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    private fun createLeftJoystickView(): FrameLayout {
-        val pad = FrameLayout(this@MainActivity).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(95, 255, 255, 255))
-                setStroke(4, Color.argb(180, 138, 180, 248))
-            }
-        }
-
-        val knob = View(this@MainActivity).apply {
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(210, 138, 180, 248))
-            }
-        }
-        pad.addView(knob, FrameLayout.LayoutParams(84, 84, Gravity.CENTER))
-
-        pad.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                    val radius = (view.width * 0.5f).coerceAtLeast(1f)
-                    val dx = event.x - radius
-                    val dy = event.y - radius
-                    val maxOffset = radius * 0.65f
-                    val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                    val scale = if (dist > maxOffset && dist > 0f) maxOffset / dist else 1f
-
-                    val clampedX = dx * scale
-                    val clampedY = dy * scale
-
-                    knob.translationX = clampedX
-                    knob.translationY = clampedY
-
-                    sandbox.joystickX = (clampedX / maxOffset).coerceIn(-1f, 1f)
-                    sandbox.joystickY = (-clampedY / maxOffset).coerceIn(-1f, 1f)
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    knob.translationX = 0f
-                    knob.translationY = 0f
-                    sandbox.joystickX = 0f
-                    sandbox.joystickY = 0f
-                    true
-                }
-                else -> false
-            }
-        }
-
-        return pad
-    }
-
-    private fun createSettingsAndWeaponMenu(): ScrollView {
+    private fun createSettingsMenu(): ScrollView {
         val scroll = ScrollView(this@MainActivity).apply {
             setBackgroundColor(Color.argb(225, 16, 20, 30))
             setPadding(20, 20, 20, 20)
@@ -723,6 +802,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 textSize = 15f
                 setTextColor(Color.rgb(138, 180, 248))
                 setPadding(0, 12, 0, 6)
+            })
+        }
+
+        addSectionTitle("CONTROLLER KEYBINDS (JOY-CON / PS4 / PS5)")
+
+        for (action in ControllerKeybindManager.GameAction.entries) {
+            val initialCode = ControllerKeybindManager.getKeyCode(action)
+            container.addView(Button(this@MainActivity).apply {
+                text = "${action.label}: ${ControllerKeybindManager.keyName(initialCode)}"
+                setOnClickListener {
+                    val updatedCode = ControllerKeybindManager.cycleKeyCode(this@MainActivity, action)
+                    text = "${action.label}: ${ControllerKeybindManager.keyName(updatedCode)}"
+                    refreshHud()
+                }
             })
         }
 
@@ -843,21 +936,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             })
         })
 
-        addSectionTitle("WEAPONS & DUMMY")
-
-        for (wType in PhysicsSandboxEngine.WeaponType.entries) {
-            container.addView(Button(this@MainActivity).apply {
-                text = "Spawn ${wType.displayName} (${wType.damage.toInt()} DMG)"
-                setOnClickListener {
-                    selectedWeapon = wType
-                    rebuildAnatomyMeshes()
-                    sandbox.spawnWeapon(wType)
-                }
-            })
-        }
+        addSectionTitle("SPAWN TABLE & DUMMY")
 
         container.addView(Button(this@MainActivity).apply {
-            text = "Clear All Weapons"
+            text = "Toggle Spawn Table Bar"
+            setOnClickListener {
+                weaponTableBar.visibility =
+                    if (weaponTableBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        })
+
+        container.addView(Button(this@MainActivity).apply {
+            text = "Clear Equipped / Dropped Weapons"
             setTextColor(Color.rgb(255, 140, 140))
             setOnClickListener {
                 sandbox.clearWeapons()
@@ -884,14 +974,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             "OFF"
         }
         val npcState = if (npcMoveEnabled && !sandbox.isDummyDown) "PATROL" else "IDLE"
+        val tableState = if (isNearSpawnTable()) "NEAR" else "AWAY"
+        val strikeKey = ControllerKeybindManager.keyName(
+            ControllerKeybindManager.getKeyCode(ControllerKeybindManager.GameAction.STRIKE)
+        )
         hudStatusText.text = String.format(
             Locale.US,
-            "HP: %.0f/%.0f | Hits: %d | NPC: %s | Wpn: %s | Gyro: %.0f°/%.0f° | Hand: %s | Vocal: %s",
+            "HP: %.0f/%.0f | Hits: %d | NPC: %s | Table: %s | Wpn: %s | Pad: %s [%s] | Gyro: %.0f°/%.0f° | Hand: %s | Vocal: %s",
             sandbox.dummyHealth,
             sandbox.maxDummyHealth,
             sandbox.totalHitsLanded,
             npcState,
+            tableState,
             selectedWeapon.displayName,
+            connectedControllerName,
+            strikeKey,
             renderer.yawDeg,
             renderer.pitchDeg,
             handText,
