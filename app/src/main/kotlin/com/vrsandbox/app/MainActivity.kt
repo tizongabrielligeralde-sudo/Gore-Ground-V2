@@ -93,16 +93,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     @Volatile
     private var isHandDetected: Boolean = false
 
-    private var cameraFacingIndex: Int = 1 // 1 = Front camera by default for hand tracking
-    private var cameraQualityIndex: Int = 0 // 0 = 320x240 for fast MediaPipe frames
+    private var cameraFacingIndex: Int = 1
+    private var cameraQualityIndex: Int = 0
 
     @Volatile
-    var currentNpcMeshBuffers: PolygonAnatomyMesh.MeshBuffers =
+    var currentNpcMeshBuffers: Any =
         PolygonAnatomyMesh.buildBuffers(PolygonAnatomyMesh.humanoidParts())
         internal set
 
     @Volatile
-    var currentHandMeshBuffers: PolygonAnatomyMesh.MeshBuffers =
+    var currentHandMeshBuffers: Any =
         PolygonAnatomyMesh.buildBuffers(PolygonAnatomyMesh.handParts())
         internal set
 
