@@ -60,6 +60,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var cameraPreviewView: TextureView
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private var mediaPipeHandTracker: MediaPipeHandTracker? = null
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var cameraManager: CameraManager? = null
@@ -68,25 +69,32 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private var lastGyroTimestampNs: Long = 0L
     private var lastNpcTickMs: Long = 0L
-    private var lastGestureStrikeMs: Long = 0L
     private var npcElapsedSec: Float = 0f
     private var playerWorldX: Float = 0f
     private var playerWorldZ: Float = 0f
     private var npcWorldX: Float = 0f
     private var npcWorldZ: Float = -3.5f
     private var npcMoveEnabled: Boolean = true
-    private var gestureStrikeEnabled: Boolean = true
     private var selectedWeapon: PhysicsSandboxEngine.WeaponType = PhysicsSandboxEngine.WeaponType.BLADE
     private var connectedControllerName: String = "NONE"
 
     private val spawnTableX = 0f
     private val spawnTableZ = -1.85f
 
+    @Volatile
     private var handNormX: Float = 0.5f
+
+    @Volatile
     private var handNormY: Float = 0.5f
+
+    @Volatile
+    private var handOpenness: Float = 0.5f
+
+    @Volatile
     private var isHandDetected: Boolean = false
-    private var lastCameraFacingIndex: Int = -1
-    private var lastCameraQualityIndex: Int = -1
+
+    private var cameraFacingIndex: Int = 1 // 1 = Front camera by default for hand tracking
+    private var cameraQualityIndex: Int = 0 // 0 = 320x240 for fast MediaPipe frames
 
     @Volatile
     var currentNpcMeshBuffers: PolygonAnatomyMesh.MeshBuffers =
@@ -121,9 +129,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private val hudUpdater = object : Runnable {
         override fun run() {
             detectConnectedController()
-            syncCameraSettingsIfChanged()
             stepPlayerAndNpc()
-            rebuildAnatomyMeshes()
+            rebuildMeshes()
             updateHandIndicatorUi()
             updateWeaponTableVisibility()
             refreshHud()
@@ -133,10 +140,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private val handFrameAnalyzer = object : Runnable {
         override fun run() {
-            if (::cameraPreviewView.isInitialized && cameraPreviewView.isAvailable && cameraDevice != null) {
-                analyzeHandFromPreview()
+            val tracker = mediaPipeHandTracker
+            if (tracker != null && tracker.isReady() &&
+                ::cameraPreviewView.isInitialized && cameraPreviewView.isAvailable && cameraDevice != null
+            ) {
+                val bitmap = cameraPreviewView.getBitmap(256, 192)
+                if (bitmap != null) {
+                    tracker.detectAsync(bitmap)
+                    bitmap.recycle()
+                }
             }
-            uiHandler.postDelayed(this, 90L)
+            uiHandler.postDelayed(this, 65L)
         }
     }
 
@@ -144,6 +158,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ControllerKeybindManager.load(this)
+
+        mediaPipeHandTracker = MediaPipeHandTracker(this) { rawX, rawY, openness, detected ->
+            if (!detected) {
+                isHandDetected = false
+                return@MediaPipeHandTracker
+            }
+            val targetX = if (cameraFacingIndex == 1) 1f - rawX else rawX
+            val targetY = rawY
+            val alpha = 0.45f
+            handNormX = if (isHandDetected) handNormX + (targetX - handNormX) * alpha else targetX
+            handNormY = if (isHandDetected) handNormY + (targetY - handNormY) * alpha else targetY
+            handOpenness = openness
+            isHandDetected = true
+        }
 
         val rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -163,15 +191,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             )
         )
 
-        // Polygon hand overlay driven by hand tracking coordinates
+        // Polygon hand overlay driven by MediaPipe landmarks
         handPolygonView = PolygonHandOverlayView(this).apply {
             visibility = View.GONE
         }
         rootLayout.addView(handPolygonView, FrameLayout.LayoutParams(130, 130))
 
-        // Small corner camera preview for hand tracking feedback
+        // Corner camera preview for MediaPipe hand input
         cameraPreviewView = TextureView(this).apply {
-            alpha = 0.75f
+            alpha = 0.7f
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
                     if (hasCameraPermission()) {
@@ -207,7 +235,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        // 3. Top-Center Status & 3-Second Respawn Indicator
+        // 3. Top-Center Status & Respawn Indicator
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -242,7 +270,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        // 4. Right-Side Menu Toggle & Settings Drawer (no virtual gamepad)
+        // 4. Right-Side Menu Toggle & Settings Drawer
         val menuToggleBtn = Button(this).apply {
             text = "MENU"
             setTextColor(Color.WHITE)
@@ -270,8 +298,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         )
 
-        // 5. Gemini Startup Splash Overlay
-        startupOverlay = createGeminiStartupOverlay {
+        // 5. Startup Splash Overlay
+        startupOverlay = createStartupOverlay {
             dismissStartupOverlay()
         }
         rootLayout.addView(
@@ -290,12 +318,142 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         detectConnectedController()
         lastNpcTickMs = SystemClock.uptimeMillis()
-        rebuildAnatomyMeshes()
+        rebuildMeshes()
         renderer.isStartupActive = true
         audio.playStartupChime()
         uiHandler.postDelayed({ dismissStartupOverlay() }, 1800L)
         uiHandler.post(hudUpdater)
         uiHandler.post(handFrameAnalyzer)
+    }
+
+    private fun hasCameraPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun startCameraTrackingIfAllowed() {
+        if (hasCameraPermission()) {
+            ensureCameraThread()
+            if (cameraPreviewView.isAvailable) {
+                openCameraPreview()
+            }
+        } else {
+            requestCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun ensureCameraThread() {
+        if (cameraThread == null) {
+            val thread = HandlerThread("MediaPipeVrCameraThread").apply { start() }
+            cameraThread = thread
+            cameraHandler = Handler(thread.looper)
+        }
+    }
+
+    private fun findCameraIdForFacing(): String? {
+        val manager = cameraManager ?: return null
+        val desiredLens = if (cameraFacingIndex == 1) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        for (id in manager.cameraIdList) {
+            val chars = manager.getCameraCharacteristics(id)
+            if (chars.get(CameraCharacteristics.LENS_FACING) == desiredLens) {
+                return id
+            }
+        }
+        return manager.cameraIdList.firstOrNull()
+    }
+
+    private fun openCameraPreview() {
+        if (!hasCameraPermission() || cameraDevice != null) return
+        val texture = cameraPreviewView.surfaceTexture ?: return
+        val cameraId = findCameraIdForFacing() ?: return
+        val manager = cameraManager ?: return
+
+        ensureCameraThread()
+        val width = if (cameraQualityIndex == 0) 320 else 640
+        val height = if (cameraQualityIndex == 0) 240 else 480
+        texture.setDefaultBufferSize(width, height)
+
+        try {
+            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    cameraDevice = device
+                    createPreviewSession(device, Surface(texture))
+                }
+
+                override fun onDisconnected(device: CameraDevice) {
+                    device.close()
+                    cameraDevice = null
+                }
+
+                override fun onError(device: CameraDevice, error: Int) {
+                    device.close()
+                    cameraDevice = null
+                }
+            }, cameraHandler)
+        } catch (_: SecurityException) {
+            isHandDetected = false
+        }
+    }
+
+    private fun createPreviewSession(device: CameraDevice, surface: Surface) {
+        try {
+            device.createCaptureSession(
+                listOf(surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        captureSession = session
+                        try {
+                            val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                addTarget(surface)
+                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                            }
+                            session.setRepeatingRequest(reqBuilder.build(), null, cameraHandler)
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        isHandDetected = false
+                    }
+                },
+                cameraHandler
+            )
+        } catch (_: Exception) {
+            isHandDetected = false
+        }
+    }
+
+    private fun closeCameraPreview() {
+        try {
+            captureSession?.close()
+        } catch (_: Exception) {
+        }
+        captureSession = null
+
+        try {
+            cameraDevice?.close()
+        } catch (_: Exception) {
+        }
+        cameraDevice = null
+        isHandDetected = false
+    }
+
+    private fun updateHandIndicatorUi() {
+        if (!::handPolygonView.isInitialized) return
+        if (!isHandDetected || renderer.isStartupActive) {
+            handPolygonView.visibility = View.GONE
+            return
+        }
+        val rootWidth = (glSurfaceView.width - handPolygonView.width).coerceAtLeast(1)
+        val rootHeight = (glSurfaceView.height - handPolygonView.height).coerceAtLeast(1)
+        handPolygonView.visibility = View.VISIBLE
+        handPolygonView.translationX = handNormX * rootWidth
+        handPolygonView.translationY = handNormY * rootHeight
+        handPolygonView.invalidate()
     }
 
     private fun detectConnectedController() {
@@ -398,7 +556,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun equipWeaponFromTable(wType: PhysicsSandboxEngine.WeaponType) {
         selectedWeapon = wType
-        rebuildAnatomyMeshes()
+        rebuildMeshes()
         try {
             sandbox.spawnWeapon(wType)
         } catch (_: Exception) {
@@ -461,7 +619,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         trySetFloatField(sandbox, "dummyZ", npcWorldZ)
     }
 
-    private fun rebuildAnatomyMeshes() {
+    private fun rebuildMeshes() {
         val walkPhase = if (npcMoveEnabled && !sandbox.isDummyDown) npcElapsedSec * 6.5f else 0f
         currentNpcMeshBuffers = PolygonAnatomyMesh.buildBuffers(
             PolygonAnatomyMesh.humanoidParts(
@@ -480,7 +638,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 x = handX,
                 y = handY,
                 z = -1.2f,
-                openAmount = if (isHandDetected) 0.85f else 0.35f
+                openAmount = if (isHandDetected) handOpenness else 0.35f
             )
         )
 
@@ -535,207 +693,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         refreshHud()
     }
 
-    private fun hasCameraPermission(): Boolean {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-    }
-
-    private fun startCameraTrackingIfAllowed() {
-        if (hasCameraPermission()) {
-            ensureCameraThread()
-            if (cameraPreviewView.isAvailable) {
-                openCameraPreview()
-            }
-        } else {
-            requestCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-        }
-    }
-
-    private fun ensureCameraThread() {
-        if (cameraThread == null) {
-            val thread = HandlerThread("VrHandCameraThread").apply { start() }
-            cameraThread = thread
-            cameraHandler = Handler(thread.looper)
-        }
-    }
-
-    private fun syncCameraSettingsIfChanged() {
-        val facing = sandbox.cameraFacingIndex
-        val quality = sandbox.cameraQualityIndex
-        if (facing != lastCameraFacingIndex || quality != lastCameraQualityIndex) {
-            lastCameraFacingIndex = facing
-            lastCameraQualityIndex = quality
-            if (hasCameraPermission() && cameraDevice != null) {
-                closeCameraPreview()
-                openCameraPreview()
-            }
-        }
-    }
-
-    private fun findCameraIdForFacing(): String? {
-        val manager = cameraManager ?: return null
-        val desiredLens = if (sandbox.cameraFacingIndex == 1) {
-            CameraCharacteristics.LENS_FACING_FRONT
-        } else {
-            CameraCharacteristics.LENS_FACING_BACK
-        }
-        for (id in manager.cameraIdList) {
-            val chars = manager.getCameraCharacteristics(id)
-            if (chars.get(CameraCharacteristics.LENS_FACING) == desiredLens) {
-                return id
-            }
-        }
-        return manager.cameraIdList.firstOrNull()
-    }
-
-    private fun openCameraPreview() {
-        if (!hasCameraPermission() || cameraDevice != null) return
-        val texture = cameraPreviewView.surfaceTexture ?: return
-        val cameraId = findCameraIdForFacing() ?: return
-        val manager = cameraManager ?: return
-
-        ensureCameraThread()
-        val width = if (sandbox.cameraQualityIndex == 0) 320 else 640
-        val height = if (sandbox.cameraQualityIndex == 0) 240 else 480
-        texture.setDefaultBufferSize(width, height)
-
-        try {
-            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(device: CameraDevice) {
-                    cameraDevice = device
-                    createPreviewSession(device, Surface(texture))
-                }
-
-                override fun onDisconnected(device: CameraDevice) {
-                    device.close()
-                    cameraDevice = null
-                }
-
-                override fun onError(device: CameraDevice, error: Int) {
-                    device.close()
-                    cameraDevice = null
-                }
-            }, cameraHandler)
-        } catch (_: SecurityException) {
-            isHandDetected = false
-        }
-    }
-
-    private fun createPreviewSession(device: CameraDevice, surface: Surface) {
-        try {
-            device.createCaptureSession(
-                listOf(surface),
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        captureSession = session
-                        try {
-                            val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                                addTarget(surface)
-                                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                            }
-                            session.setRepeatingRequest(reqBuilder.build(), null, cameraHandler)
-                        } catch (_: Exception) {
-                        }
-                    }
-
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
-                        isHandDetected = false
-                    }
-                },
-                cameraHandler
-            )
-        } catch (_: Exception) {
-            isHandDetected = false
-        }
-    }
-
-    private fun closeCameraPreview() {
-        try {
-            captureSession?.close()
-        } catch (_: Exception) {
-        }
-        captureSession = null
-
-        try {
-            cameraDevice?.close()
-        } catch (_: Exception) {
-        }
-        cameraDevice = null
-        isHandDetected = false
-    }
-
-    private fun analyzeHandFromPreview() {
-        val sampleWidth = 48
-        val sampleHeight = 36
-        val bitmap = cameraPreviewView.getBitmap(sampleWidth, sampleHeight) ?: return
-
-        var sumX = 0.0
-        var sumY = 0.0
-        var matchingPixels = 0
-
-        for (y in 0 until sampleHeight) {
-            for (x in 0 until sampleWidth) {
-                val pixel = bitmap.getPixel(x, y)
-                val r = Color.red(pixel)
-                val g = Color.green(pixel)
-                val b = Color.blue(pixel)
-
-                val isSkinTone =
-                    r > 95 && g > 40 && b > 20 &&
-                        r > g && r > b &&
-                        (maxOf(r, g, b) - minOf(r, g, b)) > 15 &&
-                        kotlin.math.abs(r - g) > 15
-
-                if (isSkinTone) {
-                    sumX += x
-                    sumY += y
-                    matchingPixels++
-                }
-            }
-        }
-        bitmap.recycle()
-
-        if (matchingPixels >= 28) {
-            val rawX = ((sumX / matchingPixels) / sampleWidth).toFloat().coerceIn(0f, 1f)
-            val rawY = ((sumY / matchingPixels) / sampleHeight).toFloat().coerceIn(0f, 1f)
-            val targetX = if (sandbox.cameraFacingIndex == 1) 1f - rawX else rawX
-            val targetY = rawY
-
-            val smoothAlpha = 0.35f
-            handNormX = if (isHandDetected) handNormX + (targetX - handNormX) * smoothAlpha else targetX
-            handNormY = if (isHandDetected) handNormY + (targetY - handNormY) * smoothAlpha else targetY
-            isHandDetected = true
-        } else {
-            isHandDetected = false
-        }
-
-        onHandTrackingUpdated(handNormX, handNormY, isHandDetected)
-    }
-
-    private fun onHandTrackingUpdated(normX: Float, normY: Float, detected: Boolean) {
-        if (!detected || !gestureStrikeEnabled || renderer.isStartupActive || sandbox.isDummyDown) return
-        val nowMs = SystemClock.uptimeMillis()
-        if (normY < 0.28f && (nowMs - lastGestureStrikeMs) > 650L) {
-            lastGestureStrikeMs = nowMs
-            triggerSafeStrike()
-        }
-        val _unused = normX
-    }
-
-    private fun updateHandIndicatorUi() {
-        if (!::handPolygonView.isInitialized) return
-        if (!isHandDetected || renderer.isStartupActive) {
-            handPolygonView.visibility = View.GONE
-            return
-        }
-        val rootWidth = (glSurfaceView.width - handPolygonView.width).coerceAtLeast(1)
-        val rootHeight = (glSurfaceView.height - handPolygonView.height).coerceAtLeast(1)
-        handPolygonView.visibility = View.VISIBLE
-        handPolygonView.translationX = handNormX * rootWidth
-        handPolygonView.translationY = handNormY * rootHeight
-        handPolygonView.invalidate()
-    }
-
     private fun dismissStartupOverlay() {
         if (!renderer.isStartupActive) return
         renderer.isStartupActive = false
@@ -746,7 +703,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         refreshHud()
     }
 
-    private fun createGeminiStartupOverlay(onEnter: () -> Unit): FrameLayout {
+    private fun createStartupOverlay(onEnter: () -> Unit): FrameLayout {
         return FrameLayout(this@MainActivity).apply {
             setBackgroundColor(Color.rgb(8, 10, 18))
             isClickable = true
@@ -759,7 +716,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
 
             val titleView = TextView(this@MainActivity).apply {
-                text = "GEMINI VR SANDBOX"
+                text = "VR SANDBOX"
                 textSize = 26f
                 setTextColor(Color.rgb(138, 180, 248))
                 gravity = Gravity.CENTER
@@ -767,7 +724,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             box.addView(titleView)
 
             val subtitleView = TextView(this@MainActivity).apply {
-                text = "Powered by Gemini • Tap to enter Arena"
+                text = "Tap to enter Arena"
                 textSize = 14f
                 setTextColor(Color.rgb(200, 210, 230))
                 gravity = Gravity.CENTER
@@ -819,22 +776,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             })
         }
 
-        addSectionTitle("CAMERA & GRAPHICS")
-
-        val camQualityBtn = Button(this@MainActivity).apply {
-            text = "Camera Quality: HIGH"
-            setOnClickListener {
-                sandbox.cameraQualityIndex = (sandbox.cameraQualityIndex + 1) % 2
-                text = if (sandbox.cameraQualityIndex == 0) "Camera Quality: LOW" else "Camera Quality: HIGH"
-            }
-        }
-        container.addView(camQualityBtn)
+        addSectionTitle("MEDIAPIPE CAMERA & GRAPHICS")
 
         val camFacingBtn = Button(this@MainActivity).apply {
-            text = "Camera Facing: REAR"
+            text = if (cameraFacingIndex == 1) "Camera Facing: FRONT" else "Camera Facing: REAR"
             setOnClickListener {
-                sandbox.cameraFacingIndex = (sandbox.cameraFacingIndex + 1) % 2
-                text = if (sandbox.cameraFacingIndex == 0) "Camera Facing: REAR" else "Camera Facing: FRONT"
+                cameraFacingIndex = (cameraFacingIndex + 1) % 2
+                text = if (cameraFacingIndex == 1) "Camera Facing: FRONT" else "Camera Facing: REAR"
+                if (hasCameraPermission() && cameraDevice != null) {
+                    closeCameraPreview()
+                    openCameraPreview()
+                }
             }
         }
         container.addView(camFacingBtn)
@@ -860,14 +812,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setOnClickListener {
                 npcMoveEnabled = !npcMoveEnabled
                 text = if (npcMoveEnabled) "NPC Patrol: ON" else "NPC Patrol: OFF"
-            }
-        })
-
-        container.addView(Button(this@MainActivity).apply {
-            text = if (gestureStrikeEnabled) "Hand Raise Strike: ON" else "Hand Raise Strike: OFF"
-            setOnClickListener {
-                gestureStrikeEnabled = !gestureStrikeEnabled
-                text = if (gestureStrikeEnabled) "Hand Raise Strike: ON" else "Hand Raise Strike: OFF"
             }
         })
 
@@ -968,10 +912,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun refreshHud() {
         val vocalText = sandbox.lastVocalReaction?.name ?: "NONE"
-        val handText = if (isHandDetected) {
-            String.format(Locale.US, "%.2f,%.2f", handNormX, handNormY)
-        } else {
-            "OFF"
+        val mpStatus = when {
+            mediaPipeHandTracker?.isReady() != true -> "NO_MODEL"
+            isHandDetected -> String.format(Locale.US, "%.2f,%.2f", handNormX, handNormY)
+            else -> "READY"
         }
         val npcState = if (npcMoveEnabled && !sandbox.isDummyDown) "PATROL" else "IDLE"
         val tableState = if (isNearSpawnTable()) "NEAR" else "AWAY"
@@ -980,7 +924,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         )
         hudStatusText.text = String.format(
             Locale.US,
-            "HP: %.0f/%.0f | Hits: %d | NPC: %s | Table: %s | Wpn: %s | Pad: %s [%s] | Gyro: %.0f°/%.0f° | Hand: %s | Vocal: %s",
+            "HP: %.0f/%.0f | Hits: %d | NPC: %s | Table: %s | Wpn: %s | Pad: %s [%s] | MP: %s | Gyro: %.0f°/%.0f° | Vocal: %s",
             sandbox.dummyHealth,
             sandbox.maxDummyHealth,
             sandbox.totalHitsLanded,
@@ -989,9 +933,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             selectedWeapon.displayName,
             connectedControllerName,
             strikeKey,
+            mpStatus,
             renderer.yawDeg,
             renderer.pitchDeg,
-            handText,
             vocalText
         )
 
@@ -1038,6 +982,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         cameraThread?.quitSafely()
         cameraThread = null
         cameraHandler = null
+        mediaPipeHandTracker?.close()
+        mediaPipeHandTracker = null
         audio.release()
     }
 
