@@ -4,303 +4,137 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-class PhysicsSandboxEngine(private val audio: StartupAudio? = null) {
+class PhysicsSandboxEngine(
+    private val audio: StartupAudio = StartupAudio()
+) {
 
-    enum class WeaponType(val displayName: String, val damage: Float, val heavyHit: Boolean) {
-        BLADE("Combat Blade", 42f, true),
-        BAT("Heavy Baton", 28f, true),
-        KNIFE("Tactical Knife", 22f, false)
+    enum class WeaponType(val displayName: String) {
+        BLADE("BLADE"),
+        HAMMER("HAMMER"),
+        SPEAR("SPEAR")
     }
 
-    enum class GoreLevel(val label: String, val multiplier: Float) {
-        OFF("Off", 0f),
-        LOW("Low", 0.5f),
-        MEDIUM("Medium", 1.0f),
-        HIGH("High", 2.0f)
+    enum class GoreLevel(val label: String) {
+        LOW("LOW"),
+        MEDIUM("MEDIUM"),
+        HIGH("HIGH")
     }
 
-    data class SpawnedWeapon(
-        val id: Int,
-        val type: WeaponType,
-        val x: Float,
-        val y: Float,
-        val z: Float,
-        val swingProgress: Float = 0f
-    )
-
-    data class GoreParticle(
-        val x: Float,
-        val y: Float,
-        val z: Float,
-        val vx: Float,
-        val vy: Float,
-        val vz: Float,
-        val life: Float,
-        val maxLife: Float
-    )
-
-    // Player & Locomotion state
-    var playerX: Float = 0f
-        private set
-    var playerY: Float = 0f
-        private set
-    var playerZ: Float = -3.5f
-        private set
-
+    @Volatile
     var joystickX: Float = 0f
+
+    @Volatile
     var joystickY: Float = 0f
-    var moveSpeed: Float = 4.2f
 
-    // Settings state
-    var goreLevel: GoreLevel = GoreLevel.HIGH
+    @Volatile
     var gyroSensitivity: Float = 1.0f
-    var lensIpdMeters: Float = 0.064f
-    var lensFovDegrees: Float = 92f
-    var cameraQualityIndex: Int = 1 // 0 = Low, 1 = High
-    var cameraFacingIndex: Int = 0 // 0 = Rear, 1 = Front
-    var graphicsQualityIndex: Int = 2 // 0 = Low, 1 = Medium, 2 = High
 
-    // NPC Dummy & 3-second respawn state
-    val dummyBaseX: Float = 0f
-    val dummyBaseY: Float = 0f
-    val dummyBaseZ: Float = 2.5f
+    @Volatile
+    var graphicsQualityIndex: Int = 2
 
+    @Volatile
+    var goreLevel: GoreLevel = GoreLevel.MEDIUM
+
+    @Volatile
+    var isDummyDown: Boolean = false
+
+    @Volatile
+    var npcX: Float = 0f
+
+    @Volatile
+    var npcZ: Float = -3.5f
+
+    @Volatile
+    var dummyX: Float = 0f
+
+    @Volatile
+    var dummyZ: Float = -3.5f
+
+    @Volatile
+    var npcVelX: Float = 0f
+
+    @Volatile
+    var npcVelZ: Float = 0f
+
+    @Volatile
+    var dummyVelX: Float = 0f
+
+    @Volatile
+    var dummyVelZ: Float = 0f
+
+    @Volatile
+    var equippedWeapon: WeaponType = WeaponType.BLADE
+        private set
+
+    @Volatile
     var dummyHealth: Float = 100f
         private set
-    val maxDummyHealth: Float = 100f
-    var isDummyDown: Boolean = false
-        private set
-    var isLimbDetached: Boolean = false
-        private set
-    var ragdollTiltAngle: Float = 0f
-        private set
-    var respawnTimer: Float = 0f
-        private set
-    val respawnDuration: Float = 3.0f
 
-    var lastVocalReaction: StartupAudio.VocalReaction? = null
-        private set
-    var totalHitsLanded: Int = 0
-        private set
+    private var lastReaction: StartupAudio.VocalReaction = StartupAudio.VocalReaction.IDLE
 
-    private var nextWeaponId = 1
-    private val weaponsLock = Any()
-    private val _spawnedWeapons = mutableListOf<SpawnedWeapon>()
-    val spawnedWeapons: List<SpawnedWeapon>
-        get() = synchronized(weaponsLock) { _spawnedWeapons.toList() }
-
-    private val goreLock = Any()
-    private val _goreParticles = mutableListOf<GoreParticle>()
-    val goreParticles: List<GoreParticle>
-        get() = synchronized(goreLock) { _goreParticles.toList() }
-
-    fun spawnWeapon(type: WeaponType) {
-        synchronized(weaponsLock) {
-            val index = _spawnedWeapons.size
-            val offsetX = ((index % 3) - 1) * 0.45f
-            val offsetY = 1.05f + (index / 3) * 0.18f
-            val offsetZ = playerZ + 1.4f
-            _spawnedWeapons.add(
-                SpawnedWeapon(
-                    id = nextWeaponId++,
-                    type = type,
-                    x = playerX + offsetX,
-                    y = offsetY,
-                    z = offsetZ,
-                    swingProgress = 0.25f
-                )
-            )
-        }
+    fun spawnWeapon(weaponType: WeaponType) {
+        equippedWeapon = weaponType
     }
 
-    fun clearWeapons() {
-        synchronized(weaponsLock) {
-            _spawnedWeapons.clear()
+    fun performStrike(yawDeg: Float, weaponType: WeaponType = equippedWeapon) {
+        equippedWeapon = weaponType
+        val rad = Math.toRadians(yawDeg.toDouble())
+        val dirX = -sin(rad).toFloat()
+        val dirZ = -cos(rad).toFloat()
+
+        val baseDamage = when (weaponType) {
+            WeaponType.BLADE -> 28f
+            WeaponType.HAMMER -> 42f
+            WeaponType.SPEAR -> 24f
         }
-    }
-
-    fun performStrike(yawDegrees: Float, weaponType: WeaponType = WeaponType.BLADE) {
-        val yawRad = Math.toRadians(yawDegrees.toDouble())
-        val forwardX = -sin(yawRad).toFloat()
-        val forwardZ = -cos(yawRad).toFloat()
-
-        // Spawn or thrust an active weapon in front of the player
-        synchronized(weaponsLock) {
-            val thrustX = playerX + forwardX * 1.15f
-            val thrustY = 1.15f
-            val thrustZ = playerZ + forwardZ * 1.15f
-            if (_spawnedWeapons.isEmpty()) {
-                _spawnedWeapons.add(
-                    SpawnedWeapon(
-                        id = nextWeaponId++,
-                        type = weaponType,
-                        x = thrustX,
-                        y = thrustY,
-                        z = thrustZ,
-                        swingProgress = 1.0f
-                    )
-                )
-            } else {
-                val lastIdx = _spawnedWeapons.lastIndex
-                val current = _spawnedWeapons[lastIdx]
-                _spawnedWeapons[lastIdx] = current.copy(
-                    x = thrustX,
-                    y = thrustY,
-                    z = thrustZ,
-                    swingProgress = 1.0f
-                )
-            }
+        val goreMultiplier = when (goreLevel) {
+            GoreLevel.LOW -> 0.85f
+            GoreLevel.MEDIUM -> 1.0f
+            GoreLevel.HIGH -> 1.25f
         }
+        val isHeavy = weaponType == WeaponType.HAMMER || goreLevel == GoreLevel.HIGH
+        val impulse = (baseDamage * goreMultiplier * 0.04f).coerceIn(0.4f, 2.2f)
 
-        // Check distance from player to NPC dummy
-        val dx = dummyBaseX - playerX
-        val dz = dummyBaseZ - playerZ
-        val dist = sqrt(dx * dx + dz * dz)
-        val reach = 4.6f
+        val norm = sqrt((dirX * dirX + dirZ * dirZ).toDouble()).toFloat().coerceAtLeast(0.001f)
+        npcVelX += (dirX / norm) * impulse
+        npcVelZ += (dirZ / norm) * impulse
+        dummyVelX = npcVelX
+        dummyVelZ = npcVelZ
 
-        if (dist <= reach) {
-            applyImpact(weaponType.damage, weaponType.heavyHit)
-        } else {
-            audio?.playImpact(heavy = false)
-        }
-    }
+        npcX += npcVelX * 0.08f
+        npcZ += npcVelZ * 0.08f
+        dummyX = npcX
+        dummyZ = npcZ
 
-    fun applyImpact(rawDamage: Float, heavy: Boolean = true) {
-        if (rawDamage <= 0f) return
-        audio?.playImpact(heavy = heavy)
-
-        if (isDummyDown) {
-            spawnGoreBurst(intensityScale = 0.6f, countOverride = 6)
-            return
-        }
-
-        totalHitsLanded += 1
-        dummyHealth = (dummyHealth - rawDamage).coerceAtLeast(0f)
-
-        // Trigger vocal reactions based on damage severity and remaining health
-        val reaction = when {
-            dummyHealth <= 0f -> StartupAudio.VocalReaction.SCREAM
-            rawDamage >= 35f || dummyHealth <= 40f -> StartupAudio.VocalReaction.CHOKE
-            else -> StartupAudio.VocalReaction.GASP
-        }
-        lastVocalReaction = reaction
-        audio?.playVocalReaction(reaction)
-
-        // Emit gore splatter particles scaled by Gore Intensity setting
-        val burstScale = if (dummyHealth <= 0f) 1.8f else 1.0f
-        spawnGoreBurst(intensityScale = burstScale)
-
-        if (dummyHealth <= 35f && goreLevel != GoreLevel.OFF) {
-            isLimbDetached = true
-        }
-
+        dummyHealth = (dummyHealth - baseDamage * goreMultiplier).coerceAtLeast(0f)
         if (dummyHealth <= 0f) {
             isDummyDown = true
-            respawnTimer = respawnDuration
-            ragdollTiltAngle = 78f
+            lastReaction = StartupAudio.VocalReaction.DOWN
+            audio.playImpact(1.0f, heavy = true)
+            audio.playVocalReaction(StartupAudio.VocalReaction.DOWN, 1.0f)
+        } else {
+            val reaction = if (isHeavy) {
+                StartupAudio.VocalReaction.GRUNT
+            } else {
+                StartupAudio.VocalReaction.HURT
+            }
+            lastReaction = reaction
+            audio.playImpact((baseDamage / 42f).coerceIn(0.2f, 1.0f), heavy = isHeavy)
+            audio.playVocalReaction(reaction, (baseDamage / 42f).coerceIn(0.2f, 1.0f))
         }
     }
 
-    private fun spawnGoreBurst(intensityScale: Float, countOverride: Int? = null) {
-        if (goreLevel == GoreLevel.OFF) return
-        val baseCount = countOverride ?: (10 * goreLevel.multiplier * intensityScale).toInt().coerceIn(4, 36)
-
-        synchronized(goreLock) {
-            for (i in 0 until baseCount) {
-                val angle = (i.toFloat() / baseCount.coerceAtLeast(1)) * (2.0 * Math.PI).toFloat()
-                val speed = 1.4f + (i % 5) * 0.55f * intensityScale
-                _goreParticles.add(
-                    GoreParticle(
-                        x = dummyBaseX,
-                        y = 1.25f + (i % 3) * 0.2f,
-                        z = dummyBaseZ,
-                        vx = cos(angle) * speed,
-                        vy = 1.8f + (i % 4) * 0.65f,
-                        vz = sin(angle) * speed,
-                        life = 0.85f,
-                        maxLife = 0.85f
-                    )
-                )
-            }
-        }
-    }
-
-    fun update(deltaSeconds: Float, yawDegrees: Float = 0f) {
-        val dt = deltaSeconds.coerceIn(0f, 0.05f)
-
-        // 1. Left Joystick Movement (relative to horizontal look direction)
-        val magSq = joystickX * joystickX + joystickY * joystickY
-        if (magSq > 0.0025f) {
-            val mag = sqrt(magSq).coerceAtMost(1f)
-            val normX = joystickX / mag
-            val normY = joystickY / mag
-
-            val yawRad = Math.toRadians(yawDegrees.toDouble())
-            val forwardX = -sin(yawRad).toFloat()
-            val forwardZ = -cos(yawRad).toFloat()
-            val rightX = cos(yawRad).toFloat()
-            val rightZ = -sin(yawRad).toFloat()
-
-            val moveX = (forwardX * normY + rightX * normX) * moveSpeed * mag * dt
-            val moveZ = (forwardZ * normY + rightZ * normX) * moveSpeed * mag * dt
-
-            playerX = (playerX + moveX).coerceIn(-14f, 14f)
-            playerZ = (playerZ + moveZ).coerceIn(-14f, 14f)
-        }
-
-        // 2. Decay weapon swing animation
-        synchronized(weaponsLock) {
-            if (_spawnedWeapons.isNotEmpty()) {
-                for (i in _spawnedWeapons.indices) {
-                    val w = _spawnedWeapons[i]
-                    if (w.swingProgress > 0f) {
-                        _spawnedWeapons[i] = w.copy(swingProgress = (w.swingProgress - dt * 2.5f).coerceAtLeast(0f))
-                    }
-                }
-            }
-        }
-
-        // 3. Update gore particles
-        synchronized(goreLock) {
-            val iter = _goreParticles.iterator()
-            while (iter.hasNext()) {
-                val p = iter.next()
-                val nextLife = p.life - dt
-                if (nextLife <= 0f) {
-                    iter.remove()
-                } else {
-                    val nextVy = p.vy - 9.8f * dt
-                    val nextY = (p.y + nextVy * dt).coerceAtLeast(0.05f)
-                    iter.remove()
-                    // Re-add updated particle
-                    _goreParticles.add(
-                        p.copy(
-                            x = p.x + p.vx * dt,
-                            y = nextY,
-                            z = p.z + p.vz * dt,
-                            vy = nextVy,
-                            life = nextLife
-                        )
-                    )
-                }
-            }
-        }
-
-        // 4. NPC Dummy 3-second respawn timer
-        if (isDummyDown) {
-            respawnTimer = (respawnTimer - dt).coerceAtLeast(0f)
-            if (respawnTimer <= 0f) {
-                respawnDummy()
-            }
-        }
-    }
-
-    fun respawnDummy() {
-        dummyHealth = maxDummyHealth
+    fun resetDummy() {
+        dummyHealth = 100f
         isDummyDown = false
-        isLimbDetached = false
-        ragdollTiltAngle = 0f
-        respawnTimer = 0f
-        lastVocalReaction = null
+        npcX = 0f
+        npcZ = -3.5f
+        dummyX = 0f
+        dummyZ = -3.5f
+        npcVelX = 0f
+        npcVelZ = 0f
+        dummyVelX = 0f
+        dummyVelZ = 0f
+        lastReaction = StartupAudio.VocalReaction.IDLE
     }
 }
