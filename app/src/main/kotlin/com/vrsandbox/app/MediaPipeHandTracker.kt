@@ -31,8 +31,12 @@ class MediaPipeHandTracker(
                 .setMinHandDetectionConfidence(0.5f)
                 .setMinHandPresenceConfidence(0.5f)
                 .setMinTrackingConfidence(0.5f)
-                .setResultListener { result, _ -> handleLandmarkResult(result) }
-                .setErrorListener { _, _ -> onResult(0.5f, 0.5f, 0.35f, false) }
+                .setResultListener { result: HandLandmarkerResult, _ ->
+                    handleLandmarkResult(result)
+                }
+                .setErrorListener { _: RuntimeException ->
+                    onResult(0.5f, 0.5f, 0.35f, false)
+                }
                 .build()
 
             handLandmarker = HandLandmarker.createFromOptions(context, options)
@@ -53,15 +57,16 @@ class MediaPipeHandTracker(
     }
 
     private fun handleLandmarkResult(result: HandLandmarkerResult) {
-        val landmarks: List<NormalizedLandmark>? = result.landmarks().firstOrNull()
+        val hands: List<List<NormalizedLandmark>> = result.landmarks()
+        val landmarks: List<NormalizedLandmark>? = hands.firstOrNull()
         if (landmarks.isNullOrEmpty()) {
             onResult(0.5f, 0.5f, 0.35f, false)
             return
         }
 
-        val palm = landmarks.getOrElse(9) { landmarks[0] }
-        val wrist = landmarks[0]
-        val middleTip = landmarks.getOrElse(12) { palm }
+        val palm: NormalizedLandmark = if (landmarks.size > 9) landmarks[9] else landmarks[0]
+        val wrist: NormalizedLandmark = landmarks[0]
+        val middleTip: NormalizedLandmark = if (landmarks.size > 12) landmarks[12] else palm
 
         val cx = palm.x().coerceIn(0f, 1f)
         val cy = palm.y().coerceIn(0f, 1f)
