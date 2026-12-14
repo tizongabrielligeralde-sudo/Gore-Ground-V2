@@ -10,6 +10,13 @@ import kotlin.math.sin
 
 class StartupAudio {
 
+    enum class VocalReaction {
+        HURT,
+        GRUNT,
+        DOWN,
+        IDLE
+    }
+
     fun playStartupChime() {
         Thread {
             try {
@@ -75,18 +82,18 @@ class StartupAudio {
 
                 track.write(samples, 0, samples.size)
                 track.play()
-                Thread.sleep((durationSec * 1000L) + 150L)
+                Thread.sleep((durationSec * 1000L).toLong() + 150L)
                 track.release()
             } catch (_: Exception) {
             }
         }.start()
     }
 
-    fun playImpact(intensity: Float = 1f) {
+    fun playImpact(intensity: Float = 1f, heavy: Boolean = false) {
         // Hook impact sound synthesis or playback here
     }
 
-    fun playVocalReaction(intensity: Float = 1f) {
+    fun playVocalReaction(reaction: VocalReaction = VocalReaction.HURT, intensity: Float = 1f) {
         // Hook NPC vocal reaction sound synthesis or playback here
     }
 }
