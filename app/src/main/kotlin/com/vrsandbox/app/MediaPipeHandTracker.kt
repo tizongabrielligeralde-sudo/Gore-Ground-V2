@@ -31,16 +31,12 @@ class MediaPipeHandTracker(
                 .setMinHandDetectionConfidence(0.5f)
                 .setMinHandPresenceConfidence(0.5f)
                 .setMinTrackingConfidence(0.5f)
-                .setResultListener { result: HandLandmarkerResult, _ ->
-                    handleLandmarkResult(result)
-                }
-                .setErrorListener { _: RuntimeException ->
-                    onResult(0.5f, 0.5f, 0.35f, false)
-                }
+                .setResultListener { result, _ -> handleLandmarkResult(result) }
+                .setErrorListener { _ -> onResult(0.5f, 0.5f, 0.35f, false) }
                 .build()
 
             handLandmarker = HandLandmarker.createFromOptions(context, options)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             handLandmarker = null
         }
     }
@@ -52,7 +48,7 @@ class MediaPipeHandTracker(
         try {
             val mpImage = BitmapImageBuilder(bitmap).build()
             landmarker.detectAsync(mpImage, SystemClock.uptimeMillis())
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -64,9 +60,9 @@ class MediaPipeHandTracker(
             return
         }
 
-        val palm: NormalizedLandmark = if (landmarks.size > 9) landmarks[9] else landmarks[0]
-        val wrist: NormalizedLandmark = landmarks[0]
-        val middleTip: NormalizedLandmark = if (landmarks.size > 12) landmarks[12] else palm
+        val palm = landmarks.getOrElse(9) { landmarks[0] }
+        val wrist = landmarks[0]
+        val middleTip = landmarks.getOrElse(12) { palm }
 
         val cx = palm.x().coerceIn(0f, 1f)
         val cy = palm.y().coerceIn(0f, 1f)
@@ -85,7 +81,7 @@ class MediaPipeHandTracker(
         if (current != null) {
             try {
                 current.close()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
     }
