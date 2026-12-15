@@ -125,7 +125,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         if (lastGyroTimestampNs != 0L) {
             val dtSeconds = (event.timestamp - lastGyroTimestampNs) / 1_000_000_000f
-            // Integrate yaw rotation rate (rad/s -> deg/s)
             val yawDeltaDeg = Math.toDegrees(event.values[1].toDouble()).toFloat() * dtSeconds
             renderer.yawDeg = (renderer.yawDeg + yawDeltaDeg) % 360f
         }
