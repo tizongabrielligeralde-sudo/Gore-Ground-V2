@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -37,7 +38,6 @@ class MainActivity : ComponentActivity() {
 
     private var handTracker: MediaPipeHandTracker? = null
     private var handOverlayView: PolygonHandOverlayView? = null
-    private var keybindManager: ControllerKeybindManager? = null
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        ControllerKeybindManager.load(this)
 
         renderer = VRRenderer(sandbox).apply {
             isStartupActive = true
@@ -101,6 +102,30 @@ class MainActivity : ComponentActivity() {
         ensureCameraPermission()
     }
 
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        when (ControllerKeybindManager.actionForKeyCode(keyCode)) {
+            ControllerKeybindManager.GameAction.STRIKE -> {
+                sandbox.performStrike(renderer.yawDeg)
+                return true
+            }
+            ControllerKeybindManager.GameAction.GRAB_WEAPON -> {
+                val nextWeapon = when (sandbox.equippedWeapon) {
+                    PhysicsSandboxEngine.WeaponType.BLADE -> PhysicsSandboxEngine.WeaponType.HAMMER
+                    PhysicsSandboxEngine.WeaponType.HAMMER -> PhysicsSandboxEngine.WeaponType.SPEAR
+                    PhysicsSandboxEngine.WeaponType.SPEAR -> PhysicsSandboxEngine.WeaponType.BLADE
+                }
+                sandbox.spawnWeapon(nextWeapon)
+                return true
+            }
+            ControllerKeybindManager.GameAction.RECENTER_GYRO -> {
+                renderer.yawDeg = 0f
+                return true
+            }
+            null -> Unit
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
     private fun ensureCameraPermission() {
         val hasCamera = ContextCompat.checkSelfPermission(
             this,
@@ -116,19 +141,16 @@ class MainActivity : ComponentActivity() {
 
     private fun initializeOptionalModules() {
         try {
-            if (keybindManager == null) {
-                keybindManager = ControllerKeybindManager(this)
-            }
             if (handOverlayView == null) {
                 handOverlayView = PolygonHandOverlayView(this)
             }
             if (handTracker == null) {
-                handTracker = MediaPipeHandTracker(this) { _ ->
-                    // Handle hand-tracking landmarks/result here
+                handTracker = MediaPipeHandTracker(this) { _, _, _, _ ->
+                    // Handle (x, y, z, isPinching) hand-tracking updates here
                 }
             }
         } catch (_: Throwable) {
-            // Keep core VR sandbox running even if an optional constructor differs
+            // Keep core VR sandbox running even if an optional module fails at runtime
         }
     }
 
