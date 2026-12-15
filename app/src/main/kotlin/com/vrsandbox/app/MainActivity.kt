@@ -1,8 +1,13 @@
 package com.vrsandbox.app
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.os.Handler
@@ -19,22 +24,22 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), SensorEventListener {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val startupAudio = StartupAudio()
     private val sandbox = PhysicsSandboxEngine(startupAudio)
+
+    private lateinit var sensorManager: SensorManager
+    private var gyroSensor: Sensor? = null
+    private var lastGyroTimestampNs: Long = 0L
 
     private lateinit var glSurfaceView: GLSurfaceView
     private lateinit var renderer: VRRenderer
     private lateinit var splashOverlay: FrameLayout
     private lateinit var menuOverlay: LinearLayout
     private lateinit var hudOverlay: LinearLayout
-
-    private var currentNpcMeshBuffers: Any? = null
-    private var currentHandMeshBuffers: Any? = null
-    private var currentWeaponMeshBuffers: Any? = null
-    private var currentWeaponTableMeshBuffers: Any? = null
+    private lateinit var statusText: TextView
 
     private var handTracker: MediaPipeHandTracker? = null
     private var handOverlayView: PolygonHandOverlayView? = null
@@ -44,6 +49,8 @@ class MainActivity : ComponentActivity() {
     ) { granted ->
         if (granted) {
             initializeOptionalModules()
+        } else {
+            statusText.text = "Camera permission denied — gyro & buttons still active"
         }
     }
 
@@ -58,6 +65,9 @@ class MainActivity : ComponentActivity() {
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ControllerKeybindManager.load(this)
+
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
         renderer = VRRenderer(sandbox).apply {
             isStartupActive = true
@@ -85,6 +95,14 @@ class MainActivity : ComponentActivity() {
             )
         )
 
+        handOverlayView = PolygonHandOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        rootLayout.addView(handOverlayView)
+
         splashOverlay = buildSplashOverlay()
         menuOverlay = buildMenuOverlay()
         hudOverlay = buildHudOverlay()
@@ -101,6 +119,20 @@ class MainActivity : ComponentActivity() {
 
         ensureCameraPermission()
     }
+
+    override fun onSensorChanged(event: SensorEvent?) {
+        if (event == null || event.sensor.type != Sensor.TYPE_GYROSCOPE) return
+
+        if (lastGyroTimestampNs != 0L) {
+            val dtSeconds = (event.timestamp - lastGyroTimestampNs) / 1_000_000_000f
+            // Integrate yaw rotation rate (rad/s -> deg/s)
+            val yawDeltaDeg = Math.toDegrees(event.values[1].toDouble()).toFloat() * dtSeconds
+            renderer.yawDeg = (renderer.yawDeg + yawDeltaDeg) % 360f
+        }
+        lastGyroTimestampNs = event.timestamp
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         when (ControllerKeybindManager.actionForKeyCode(keyCode)) {
@@ -119,6 +151,7 @@ class MainActivity : ComponentActivity() {
             }
             ControllerKeybindManager.GameAction.RECENTER_GYRO -> {
                 renderer.yawDeg = 0f
+                lastGyroTimestampNs = 0L
                 return true
             }
             null -> Unit
@@ -141,16 +174,20 @@ class MainActivity : ComponentActivity() {
 
     private fun initializeOptionalModules() {
         try {
-            if (handOverlayView == null) {
-                handOverlayView = PolygonHandOverlayView(this)
-            }
             if (handTracker == null) {
-                handTracker = MediaPipeHandTracker(this) { _, _, _, _ ->
-                    // Handle (x, y, z, isPinching) hand-tracking updates here
+                handTracker = MediaPipeHandTracker(this) { x, y, z, isPinching ->
+                    mainHandler.post {
+                        statusText.text = "Hand (${"%.2f".format(x)}, ${"%.2f".format(y)}, ${"%.2f".format(z)}) Pinch=$isPinching"
+                        if (isPinching && !renderer.isStartupActive) {
+                            sandbox.performStrike(renderer.yawDeg)
+                        }
+                    }
                 }
             }
-        } catch (_: Throwable) {
-            // Keep core VR sandbox running even if an optional module fails at runtime
+        } catch (t: Throwable) {
+            mainHandler.post {
+                statusText.text = "Hand tracker init note: ${t.message}"
+            }
         }
     }
 
@@ -241,7 +278,7 @@ class MainActivity : ComponentActivity() {
 
     private fun buildHudOverlay(): LinearLayout {
         return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             gravity = Gravity.TOP or Gravity.START
             visibility = View.GONE
             setPadding(24, 24, 24, 24)
@@ -249,6 +286,10 @@ class MainActivity : ComponentActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             )
+
+            val buttonRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
 
             val strikeButton = Button(context).apply {
                 text = "STRIKE"
@@ -277,9 +318,19 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            addView(strikeButton)
-            addView(weaponButton)
-            addView(resetButton)
+            statusText = TextView(context).apply {
+                text = "Gyro + Hand Tracking Ready"
+                setTextColor(Color.WHITE)
+                textSize = 13f
+                setPadding(0, 12, 0, 0)
+            }
+
+            buttonRow.addView(strikeButton)
+            buttonRow.addView(weaponButton)
+            buttonRow.addView(resetButton)
+
+            addView(buttonRow)
+            addView(statusText)
         }
     }
 
@@ -307,9 +358,16 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         glSurfaceView.onResume()
+        lastGyroTimestampNs = 0L
+        gyroSensor?.let { sensor ->
+            sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
+        }
     }
 
     override fun onPause() {
+        gyroSensor?.let { sensor ->
+            sensorManager.unregisterListener(this, sensor)
+        }
         glSurfaceView.onPause()
         super.onPause()
     }
